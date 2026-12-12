@@ -1,0 +1,42 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# Usage: postinst configure|abort-remove|abort-deconfigure|triggered
+set -eu
+marker=/var/run/pie-gpud/driver-starts
+job=/System/Library/LaunchDaemons/com.blueberrypieos.system.gpud.plist
+piegfx_loaded() {
+	loaded=$(kextstat -l 2>/dev/null) &&
+	printf '%s\n' "$loaded" | awk -v id=com.blueberrypieos.driver.PIEGfx '
+		{ for (i = 1; i <= NF; i++) if ($i == id) found = 1 }
+		END { exit !found }'
+}
+case "${1:-}" in
+	configure|abort-remove|abort-deconfigure)
+		ctl=$(command -v launchctl || true)
+		if [ -z "$ctl" ]; then
+			rm -f "$marker"
+			exit 0
+		fi
+		if ! piegfx_loaded; then
+			rm -f "$marker"
+			echo 'pie-gpud: PIEGfx is not loaded; pie-gpud starts at the next boot.' >&2
+			exit 0
+		fi
+		"$ctl" unload "$job" 2>/dev/null || true
+		rm -f "$marker"
+		"$ctl" load "$job" || true
+		;;
+	triggered)
+		[ -f "$job" ] || exit 0
+		ctl=$(command -v launchctl || true)
+		if [ -z "$ctl" ] || ! piegfx_loaded; then
+			rm -f "$marker"
+			exit 0
+		fi
+		"$ctl" unload "$job" 2>/dev/null || true
+		rm -f "$marker"
+		"$ctl" load "$job" || true
+		;;
+esac
+exit 0

@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+
+include /usr/share/pietoolchain/rules.mk
+
+install:
+	$(MAKE) -C $(SRCROOT) -j$(JOBS) PIETOOLCHAIN=/usr/lib/pietoolchain PIE_SDK=$(SYSROOT) \
+		CFLAGS='$(BASE_CFLAGS)' LDFLAGS='$(BASE_LDFLAGS)' \
+		O=$(OBJ) DESTDIR=$(ROOT) install
+	install -Dm755 $(SRCROOT)/debian/piedisplay.postinst $(ROOT)/DEBIAN/postinst
+	install -Dm755 $(SRCROOT)/debian/piedisplay.prerm $(ROOT)/DEBIAN/prerm
+	install -Dm644 $(SRCROOT)/debian/piedisplay.triggers $(ROOT)/DEBIAN/triggers
+
+.PHONY: install
