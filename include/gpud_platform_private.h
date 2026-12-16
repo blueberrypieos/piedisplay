@@ -78,8 +78,7 @@ void gpud_gpu_budget_uncharge(struct gpud_gpu_account *budget, unsigned long lon
 int gpud_gpu_budget_reserve(struct gpud_gpu_account *budget, unsigned long long bytes);
 void gpud_gpu_budget_unreserve(struct gpud_gpu_account *budget, unsigned long long bytes);
 void gpud_gpu_memory_counts(unsigned long long *buffers, unsigned long long *imports, unsigned long long *bytes);
-unsigned int gpud_gpu_surface_identity(unsigned int port);
-unsigned long long gpud_gpu_surface_size(unsigned int port);
+void gpud_gpu_surface_info(struct gpud_gpu_surface_ref *surface);
 unsigned long long gpud_gpu_dma_mask(void);
 int gpud_gpu_measure_dma(void);
 unsigned int gpud_gpu_release_chunk(void);

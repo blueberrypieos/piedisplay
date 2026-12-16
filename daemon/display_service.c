@@ -2,6 +2,7 @@
 /* Copyright (c) 2026 The Blueberry Pie OS Authors */
 #include <errno.h>
 #include <mach/mach.h>
+#include <mach/mach_traps.h>
 #include <servers/bootstrap.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include "gpud_display_schedule.h"
 static mach_port_t service_port, port_set, owner_port, session_port;
 static audit_token_t owner_audit;
+static uint32_t authorized_pid,authorized_pidversion;
 static uint64_t session, next_session;
 static int failed,recovering,poll_logged;
 static unsigned long long pending_hotplug,owner_generation;
@@ -50,13 +52,30 @@ static int zero_bytes(const void *data,size_t count)
 }
 static int owner(const struct gpud_display_request *request,const audit_token_t *audit)
 { return session_port && request->header.msgh_local_port==session_port && audit && !memcmp(audit,&owner_audit,sizeof(*audit)); }
+static int authorize(int32_t pid)
+{
+    audit_token_t token={0};
+    if (pid) {
+        mach_port_t task=MACH_PORT_NULL;
+        mach_msg_type_number_t count=TASK_AUDIT_TOKEN_COUNT;
+        kern_return_t error=task_name_for_pid(mach_task_self(),pid,&task);
+        if (error || !MACH_PORT_VALID(task)) return -ENOENT;
+        error=task_info(task,TASK_AUDIT_TOKEN,(task_info_t)&token,&count);
+        mach_port_deallocate(mach_task_self(),task);
+        if (error || count!=TASK_AUDIT_TOKEN_COUNT || token.val[5]!=(uint32_t)pid) return -EIO;
+    }
+    authorized_pid=token.val[5];
+    authorized_pidversion=0;
+    fprintf(stderr,"pie-gpud: display authorize pid=%u\n",authorized_pid);
+    return 0;
+}
 static unsigned int validate(const struct gpud_display_request *r)
 {
     if (r->header.msgh_id!=GPUD_DISPLAY_REQUEST_ID || r->header.msgh_size!=sizeof(*r) ||
         !(r->header.msgh_bits&MACH_MSGH_BITS_COMPLEX) || r->body.msgh_descriptor_count!=GPUD_DISPLAY_PORTS ||
         MACH_MSGH_BITS_REMOTE(r->header.msgh_bits)!=MACH_MSG_TYPE_PORT_SEND_ONCE) return GPUD_DISPLAY_EINVAL;
     if (r->version!=GPUD_DISPLAY_VERSION) return GPUD_DISPLAY_EVERSION;
-    if (r->reserved || r->opcode<GPUD_DISPLAY_HELLO || r->opcode>GPUD_DISPLAY_HUD_GET) return GPUD_DISPLAY_EINVAL;
+    if (r->reserved || r->opcode<GPUD_DISPLAY_HELLO || r->opcode>GPUD_DISPLAY_AUTHORIZE) return GPUD_DISPLAY_EINVAL;
     unsigned int mask=r->opcode==GPUD_DISPLAY_ATOMIC?GPUD_DISPLAY_TEST_ONLY|GPUD_DISPLAY_ALLOW_MODESET:
         r->opcode==GPUD_DISPLAY_ACQUIRE?GPUD_DISPLAY_ALLOW_UNRECOVERED:0;
     if (r->flags&~mask) return GPUD_DISPLAY_EINVAL;
@@ -71,6 +90,10 @@ static unsigned int validate(const struct gpud_display_request *r)
     case GPUD_DISPLAY_BUFFER_RELEASE: used=sizeof(r->data.buffer); break;
     case GPUD_DISPLAY_HUD_SET:
         used=sizeof(r->data.hud); if (r->data.hud.enabled>1) return GPUD_DISPLAY_EINVAL; break;
+    case GPUD_DISPLAY_AUTHORIZE:
+        used=sizeof(r->data.authorize);
+        if (r->generation || r->data.authorize.pid<0) return GPUD_DISPLAY_EINVAL;
+        break;
     case GPUD_DISPLAY_VBLANK_ARM: case GPUD_DISPLAY_GET_VBLANK:
         used=sizeof(r->data.vblank); if (r->data.vblank.reserved) return GPUD_DISPLAY_EINVAL; break;
     case GPUD_DISPLAY_ATOMIC: {
@@ -125,7 +148,8 @@ static int restore_console(void)
     struct gpud_display_update waiting;
     while (gpud_display_cancel_waiting(&waiting)) {}
     int error=gpud_display_close();
-    recovering=error==-EBUSY && !gpud_display_release_terminal();
+    recovering=error==-EINPROGRESS || (error==-EBUSY && !gpud_display_release_terminal());
+    if (error==-EINPROGRESS) error=-EBUSY;
     if (error && !recovering) failed=error;
     return error;
 }
@@ -218,7 +242,9 @@ static void incoming_request(void *context,void *message,const void *identity)
     int is_owner=owner(r,audit),admin=audit && !audit->val[1],error=0;
     int needs_owner=r->opcode==GPUD_DISPLAY_RELEASE || r->opcode==GPUD_DISPLAY_BUFFER_IMPORT ||
         r->opcode==GPUD_DISPLAY_BUFFER_RELEASE || r->opcode==GPUD_DISPLAY_ATOMIC || r->opcode==GPUD_DISPLAY_VBLANK_ARM;
-    if ((needs_owner && !is_owner) || ((r->opcode==GPUD_DISPLAY_GET_STATS || r->opcode>=GPUD_DISPLAY_HUD_SET) && !is_owner && !admin)) {
+    int owner_or_admin=r->opcode==GPUD_DISPLAY_GET_STATS || r->opcode==GPUD_DISPLAY_HUD_SET || r->opcode==GPUD_DISPLAY_HUD_GET;
+    if ((needs_owner && !is_owner) || (owner_or_admin && !is_owner && !admin) ||
+        (r->opcode==GPUD_DISPLAY_AUTHORIZE && !admin)) {
         b->result=GPUD_DISPLAY_EACCES; goto respond;
     }
     if (r->opcode==GPUD_DISPLAY_HELLO || r->opcode==GPUD_DISPLAY_GET_RESOURCES || r->opcode==GPUD_DISPLAY_GET_OUTPUT) {
@@ -232,7 +258,14 @@ static void incoming_request(void *context,void *message,const void *identity)
     }
     switch (r->opcode) {
     case GPUD_DISPLAY_HELLO: break;
+    case GPUD_DISPLAY_AUTHORIZE:
+        error=authorize(r->data.authorize.pid);
+        break;
     case GPUD_DISPLAY_ACQUIRE:
+        if (!admin && (!authorized_pid || audit->val[5]!=authorized_pid ||
+                       (authorized_pidversion && audit->val[7]!=authorized_pidversion))) {
+            error=-EACCES; break;
+        }
         if (session_port) { error=-EBUSY; break; }
         if (failed) { error=failed; break; }
         if (recovering) { error=-EBUSY; break; }
@@ -251,6 +284,7 @@ static void incoming_request(void *context,void *message,const void *identity)
         if (!error) {
             acquired_session=session; b->session.name=session_port; b->session.disposition=MACH_MSG_TYPE_MOVE_SEND; b->session_id=session;
             owner_generation=b->generation;
+            if (!admin && !authorized_pidversion) authorized_pidversion=audit->val[7];
             if (pending_hotplug<=owner_generation) pending_hotplug=0;
         }
         break;
@@ -335,6 +369,7 @@ respond:
 int gpud_display_service_owns(void) { return session_port!=0; }
 int gpud_display_service_start(void)
 {
+    authorized_pid=authorized_pidversion=0;
     kern_return_t error=bootstrap_check_in(bootstrap_port,GPUD_DISPLAY_SERVICE,&service_port);
     if (!error) error=mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_PORT_SET,&port_set);
     if (!error) error=gpud_loop_open(GPUD_LOOP_DISPLAY,port_set);

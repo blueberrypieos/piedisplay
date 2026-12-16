@@ -53,6 +53,10 @@ static mach_port_t service_port, port_set;
 static pthread_t worker;
 static int running, stopping, fatal, hardware_error, shutdown_error, backend_ready, initialized;
 static uint64_t serial;
+int gpud_gpu_service_stopping(void)
+{
+    return __atomic_load_n(&stopping,__ATOMIC_ACQUIRE) || __atomic_load_n(&fatal,__ATOMIC_ACQUIRE);
+}
 int gpud_gpu_requests_pending(void)
 {
     const mach_port_t ports[] = {service_port};
@@ -384,8 +388,7 @@ static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit
             struct gpud_gpu_surface_ref surface={0};
             if (call->opcode==GPUD_GPU_IMPORT_SURFACE) {
                 surface.port=request->ports[1].name;
-                surface.identity=gpud_gpu_surface_identity(surface.port);
-                surface.size=gpud_gpu_surface_size(surface.port);
+                gpud_gpu_surface_info(&surface);
             }
             unsigned int refused=call->opcode>=GPUD_GPU_DRIVER_FIRST?gpud_gpu_private_check(call):0;
             if (refused) { reply.data.result=refused; respond(&reply); return; }
@@ -447,7 +450,7 @@ static void *serve(void *unused)
     maintenance_at=gpud_loop_now();
     if (gpud_loop_timer_set(GPUD_LOOP_GPU,0,maintenance_at,maintenance,NULL)) maintenance_at=~0ULL;
     for (;;) {
-        int stop=__atomic_load_n(&stopping,__ATOMIC_ACQUIRE) || __atomic_load_n(&fatal,__ATOMIC_ACQUIRE);
+        int stop=gpud_gpu_service_stopping();
         unsigned int active=0;
         for (unsigned int i=0;i<GPUD_GPU_MAX_SESSIONS;i++) if (clients[i].backend) { active++; if (stop) closing(&clients[i],1); }
         audit_clients(now_ns());

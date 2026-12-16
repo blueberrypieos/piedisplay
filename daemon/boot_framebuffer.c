@@ -228,12 +228,17 @@ static int load_scene(IOSurfaceRef source)
     if (!error) {
         if (IOSurfaceLock(copy_base,0,NULL)) error=-EIO;
         else {
-            for (unsigned int y=0;y<mode.vdisplay;y++) memcpy((char *)IOSurfaceGetBaseAddress(copy_base)+y*IOSurfaceGetBytesPerRow(copy_base),
-                (const char *)IOSurfaceGetBaseAddress(source)+y*IOSurfaceGetBytesPerRow(source),(size_t)mode.hdisplay*4);
-            if (IOSurfaceLock(copy_frame,0,NULL)) error=-EIO;
+            const char *src=IOSurfaceGetBaseAddress(source);
+            char *base=IOSurfaceGetBaseAddress(copy_base);
+            if (!src || !base || IOSurfaceLock(copy_frame,0,NULL)) error=-EIO;
             else {
-                for (unsigned int y=0;y<mode.vdisplay;y++) memcpy((char *)IOSurfaceGetBaseAddress(copy_frame)+y*IOSurfaceGetBytesPerRow(copy_frame),
-                    (const char *)IOSurfaceGetBaseAddress(copy_base)+y*IOSurfaceGetBytesPerRow(copy_base),(size_t)mode.hdisplay*4);
+                char *frame=IOSurfaceGetBaseAddress(copy_frame);
+                if (!frame) error=-EIO;
+                for (unsigned int y=0;!error && y<mode.vdisplay;y++) {
+                    char *row=base+y*IOSurfaceGetBytesPerRow(copy_base);
+                    memcpy(row,src+y*IOSurfaceGetBytesPerRow(source),(size_t)mode.hdisplay*4);
+                    memcpy(frame+y*IOSurfaceGetBytesPerRow(copy_frame),row,(size_t)mode.hdisplay*4);
+                }
                 if (IOSurfaceUnlock(copy_frame,0,NULL)) error=-EIO;
             }
             if (IOSurfaceUnlock(copy_base,0,NULL)) error=-EIO;
@@ -251,15 +256,17 @@ static int blend_hud(void)
     IOSurfaceRef hud=error?NULL:IOSurfaceLookupFromMachPort(port);
     if (!hud || IOSurfaceLock(copy_frame,0,NULL)) { if (hud) CFRelease(hud); return -EIO; }
     size_t pitch=IOSurfaceGetBytesPerRow(copy_frame),base_pitch=IOSurfaceGetBytesPerRow(copy_base);
-    if (w<=mode.hdisplay && h<=mode.vdisplay) for (unsigned int y=0;y<h;y++)
-        memcpy((char *)IOSurfaceGetBaseAddress(copy_frame)+y*pitch+(mode.hdisplay-w)*4,
-            (const char *)IOSurfaceGetBaseAddress(copy_base)+y*base_pitch+(mode.hdisplay-w)*4,(size_t)w*4);
-    if (IOSurfaceLock(hud,0,NULL)) error=-EIO;
+    char *frame=IOSurfaceGetBaseAddress(copy_frame);
+    const char *base=IOSurfaceGetBaseAddress(copy_base);
+    if (!frame || !base || w>mode.hdisplay || h>mode.vdisplay || IOSurfaceLock(hud,0,NULL)) error=-EIO;
     else {
         size_t hud_pitch=IOSurfaceGetBytesPerRow(hud);
-        for (unsigned int y=0;y<h;y++) {
-            uint32_t *dst=(void *)((char *)IOSurfaceGetBaseAddress(copy_frame)+y*pitch);
-            const uint32_t *src=(const void *)((const char *)IOSurfaceGetBaseAddress(hud)+y*hud_pitch);
+        const char *pixels=IOSurfaceGetBaseAddress(hud);
+        if (!pixels) error=-EIO;
+        for (unsigned int y=0;!error && y<h;y++) {
+            uint32_t *dst=(void *)(frame+y*pitch);
+            const uint32_t *src=(const void *)(pixels+y*hud_pitch);
+            memcpy(dst+mode.hdisplay-w,base+y*base_pitch+(mode.hdisplay-w)*4,(size_t)w*4);
             for (unsigned int x=0;x<w;x++) {
                 uint32_t pixel=src[x],back=dst[mode.hdisplay-w+x],alpha=pixel>>24;
                 uint32_t result=0;

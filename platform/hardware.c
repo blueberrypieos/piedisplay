@@ -870,6 +870,10 @@ int gpud_gpu_suspend_ack(unsigned long long sequence,int refused)
         sequence,refused,error);
     return error?-EIO:0;
 }
+static int mali_power_cancelled(unsigned int operation)
+{
+    return operation==GPUD_POWER_ON && (gpud_should_stop() || gpud_gpu_service_stopping());
+}
 int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
 {
     if (state) *state=kPIEGfxUnknown;
@@ -882,6 +886,7 @@ int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
     pthread_mutex_lock(&power_lock);
     failed=gpud_device_error(GPUD_DEVICE_GPU)?-EIO:gpud_gpu_device_error();
     if (operation<3 && failed && !release) { pthread_mutex_unlock(&power_lock); return failed; }
+    if (mali_power_cancelled(operation)) { pthread_mutex_unlock(&power_lock); return -ECANCELED; }
     gpud_gpu_power_begin(operation);
     int status=operation==3?0:gpu_interrupts_suspend();
     int transition=!status && (operation==0 || operation==2);
@@ -893,7 +898,9 @@ int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
         unsigned long long until=gpud_platform_uptime_ns()+GPUD_MALI_SUSPEND_WAIT_NS;
         unsigned int retries=0;
         while (!status && error==kIOReturnBusy && gpud_platform_uptime_ns()<until) {
+            if (mali_power_cancelled(operation)) break;
             gpud_sleep_us(10000);
+            if (mali_power_cancelled(operation)) break;
             retries++;
             error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPower,(uint64_t[]){kPIEGfxTargetMali,operation},2,NULL,NULL);
         }
@@ -907,10 +914,6 @@ int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
     if (!status && (queried || count!=1 || power>kPIEGfxUnknown ||
         (operation<3 && power!=(operation==1?kPIEGfxOff:kPIEGfxOn)))) status=queried?gpu_power_status(queried):-EIO;
     if (operation==3 && !status && power==kPIEGfxUnknown) status=-ENODEV;
-    if (status==-EBUSY && (error==kIOReturnBusy || queried==kIOReturnBusy)) {
-        fprintf(stderr,"pie-gpud: Mali refuses calls after a failed preparation operation=%u\n",operation);
-        status=-EIO;
-    }
     if (!status && (operation==0 || operation==2)) status=gpud_gpu_mappings(1);
     if (!status && operation==1) gpud_gpu_mmu_disabled();
     if (!status && (operation==0 || operation==2)) gpud_gpu_mmu_active();
@@ -920,7 +923,13 @@ int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
         fprintf(stderr,"pie-gpud: Mali released after a GPU failure result=%d\n",status);
         status=failed;
     }
-    status=gpu_power_failure(operation,status);
+    int suspend_busy=operation==GPUD_POWER_ON && error==kIOReturnBusy && status==-EBUSY &&
+        !queried && count==1 && power==kPIEGfxOff && !gpud_device_error(GPUD_DEVICE_GPU) &&
+        !gpud_gpu_device_error() && !gpud_gpu_retirement_error() && !gpud_platform_io_status();
+    if (!suspend_busy) {
+        if (status==-EBUSY && (error==kIOReturnBusy || queried==kIOReturnBusy)) status=-EIO;
+        status=gpu_power_failure(operation,status);
+    }
     gpu_count_reset(operation,status);
     if (operation<3) fprintf(stderr,"pie-gpud: Mali power operation=%u result=%#x query=%#x state=%llu count=%u status=%d\n",
         operation,error,queried,power,count,status);

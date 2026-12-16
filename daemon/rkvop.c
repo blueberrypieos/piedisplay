@@ -23,6 +23,7 @@
 #define RKVOP_WAKE_SLOW_NS 250000000ULL
 #define RKVOP_WAKE_FAST_FOR_NS 500000000ULL
 #define RKVOP_WAKE_REPORT_NS 1000000000ULL
+#define RKVOP_CONSOLE_ATTEMPTS 4U
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pie_vop2_io io;
 static struct gpud_display_mode mode;
@@ -34,13 +35,13 @@ static struct gpud_display_update completed;
 static void *irq;
 static mach_vm_address_t mapping;
 static uint32_t memory_type;
-static uint64_t sequence, timestamp, last_vblank, cookie;
+static uint64_t sequence, timestamp, last_vblank, cookie, generation = 1;
 static uint64_t vblank_targets[3];
 #define RKVOP_FS_LINGER 8U
 static unsigned int fs_enabled, fs_idle;
-static unsigned int selected, owned, vblank, pending, submitted, notify_commit, wake_pending, sleeping, closing;
-static unsigned int acquired, wake_console;
-static uint64_t standby_since, wake_count;
+static unsigned int selecting, selected, owned, vblank, pending, submitted, notify_commit, wake_pending, sleeping, closing;
+static unsigned int acquired, wake_acquired, wake_console, console_attempts;
+static uint64_t standby_since, wake_count, console_retry_at;
 static unsigned int standby_reported;
 static pthread_t power_thread;
 static IONotificationPortRef power_port;
@@ -136,7 +137,7 @@ static void interrupt(void *argument)
     }
     uint32_t status = io.read(io.context, PIE_VOP2_INTR_STATUS1) & 0x2fdU;
     if (status) io.write(io.context, PIE_VOP2_INTR_CLR1, status << 16 | status);
-    if (wake_pending) {
+    if (wake_pending || closing) {
         pthread_mutex_unlock(&lock);
         irq_record(status, RKVOP_IRQ_IGNORED);
         return;
@@ -152,7 +153,7 @@ static void interrupt(void *argument)
             memcpy(current, queued, sizeof(current));
             completed = (struct gpud_display_update){
                 .kind = notify_commit?GPUD_DISPLAY_PRESENTED:GPUD_DISPLAY_VBLANK, .output_id = 1, .cookie = cookie,
-                .sequence = sequence, .timestamp_ns = now, .generation = 1,
+                .sequence = sequence, .timestamp_ns = now, .generation = generation,
                 .direct=!!(current[0].state.flags&GPUD_DISPLAY_STATE_DIRECT) };
             pending = submitted = 0;
             presented = 1;
@@ -181,11 +182,19 @@ static void wake_begin_locked(void)
     standby_reported = 0;
     wake_count++;
     wake_console = 0;
+    console_attempts = 0;
+    console_retry_at = 0;
+}
+static int panel_waking_locked(void)
+{
+    if (!sleeping && !wake_pending && (io.read(io.context, PIE_VOP2_VP1) & (1U << 31)))
+        wake_begin_locked();
+    return sleeping || wake_pending;
 }
 void gpud_display_resume_notify(unsigned long long resume)
 {
     pthread_mutex_lock(&lock);
-    unsigned int armed = selected, held = pending && submitted;
+    unsigned int armed = selecting || selected, held = pending && submitted;
     if (armed) wake_begin_locked();
     pthread_mutex_unlock(&lock);
     fprintf(stderr, "pie-gpud: rkvop display resume sequence=%llu selected=%u in_flight=%u\n", resume, armed, held);
@@ -245,6 +254,9 @@ int gpud_rkvop_start(void)
         fprintf(stderr,"pie-gpud: rkvop requires idle VP0\n");
         gpud_rkvop_stop(); return -EINVAL;
     }
+    pthread_mutex_lock(&lock);
+    selecting = 1;
+    pthread_mutex_unlock(&lock);
     uint64_t wanted = kPIEGfxExtensionDisplayResume, granted = 0;
     uint32_t count = 1;
     kern_return_t negotiated = IOConnectCallScalarMethod(gpud_display_connection(), kPIEGfxNegotiateExtensions,
@@ -270,14 +282,13 @@ int gpud_rkvop_start(void)
     if (pthread_create(&power_thread, NULL, power_run, NULL)) { gpud_rkvop_stop(); return -EIO; }
     power_started = 1;
     pthread_mutex_lock(&lock);
+    selecting = 0;
     selected = 1;
-    if (!sleeping) {
-        io.write(io.context, PIE_VOP2_INTR_CLR1, 0x00010001U);
-        io.write(io.context, PIE_VOP2_INTR_EN1, 0x00010001U);
-        fs_enabled = 1; fs_idle = 0;
-    }
+    int waking = panel_waking_locked();
+    if (!waking) fs_want(monotonic_ns());
     pthread_mutex_unlock(&lock);
     gpud_platform_irq_enable(irq);
+    if (waking) gpud_loop_wake(GPUD_LOOP_DISPLAY, GPUD_WAKE_DISPLAY);
     fprintf(stderr, "pie-gpud: rkvop DSI-1 %ux%u refresh=%u clock_hz=%llu primary=Esmart0 HUD=Smart0\n",
         mode.hdisplay, mode.vdisplay, mode.vrefresh, info.pixelClockHz);
     return 0;
@@ -286,12 +297,13 @@ int gpud_rkvop_start(void)
 unsigned long long gpud_rkvop_capabilities(void)
 {
     return GPUD_DISPLAY_CAP_AVAILABLE | GPUD_DISPLAY_CAP_SURFACES | GPUD_DISPLAY_CAP_ATOMIC |
-        GPUD_DISPLAY_CAP_VBLANK | GPUD_DISPLAY_CAP_TIMELINES | GPUD_DISPLAY_CAP_PLANES | GPUD_DISPLAY_CAP_HUD;
+        GPUD_DISPLAY_CAP_VBLANK | GPUD_DISPLAY_CAP_TIMELINES | GPUD_DISPLAY_CAP_PLANES | GPUD_DISPLAY_CAP_HUD |
+        GPUD_DISPLAY_CAP_HOTPLUG;
 }
-int gpud_rkvop_outputs(unsigned int index, struct gpud_display_output *output, unsigned int *count, unsigned long long *generation)
+int gpud_rkvop_outputs(unsigned int index, struct gpud_display_output *output, unsigned int *count, unsigned long long *generation_out)
 {
     memset(output, 0, sizeof(*output));
-    *count = 1; *generation = 1;
+    *count = 1; *generation_out = generation;
     if (index) return -ENOENT;
     output->id = output->connection = output->enabled = output->mode_count = 1;
     memcpy(output->name, "DSI-1", sizeof("DSI-1"));
@@ -385,29 +397,40 @@ int gpud_rkvop_poll(struct gpud_display_update *update)
     if (gpud_device_error(GPUD_DEVICE_DISPLAY)) return -EIO;
     memset(update, 0, sizeof(*update));
     pthread_mutex_lock(&lock);
-    unsigned int console = 0;
-    uint64_t console_wake = 0;
+    uint64_t now = monotonic_ns(), retry_at = 0, console_wake = 0;
+    unsigned int attempt = 0;
     unsigned int running = wake_pending && !sleeping && !(io.read(io.context, PIE_VOP2_VP1) & (1U << 31));
-    if (running && !owned && !acquired && !closing && !wake_console) {
-        wake_console = 1;
-        console = 1;
-        console_wake = wake_count;
+    if (running && (closing || (!owned && !acquired)) && !wake_console && console_attempts < RKVOP_CONSOLE_ATTEMPTS) {
+        if (now < console_retry_at) retry_at = console_retry_at;
+        else {
+            console_wake = wake_count;
+            attempt = ++console_attempts;
+            wake_console = 1;
+        }
     } else if (running && wake_console != 1) {
         wake_pending = 0;
-        wake_console = 0;
         if (standby_reported)
             fprintf(stderr, "pie-gpud: rkvop VP1 left standby %llu ms after wake\n",
                 (unsigned long long)((monotonic_ns() - standby_since) / 1000000ULL));
         standby_since = 0;
         standby_reported = 0;
-        if (owned && !closing) {
+        if (closing) {
+            pthread_mutex_unlock(&lock);
+            return 0;
+        }
+        wake_console = console_attempts = 0;
+        if (owned) {
             if (!pending) { memcpy(queued, current, sizeof(queued)); pending = 1; notify_commit = 0; }
             if (gpud_rkvop_plan(&io, &mode, queued, &plan)) { pthread_mutex_unlock(&lock); return -EIO; }
             gpud_rkvop_apply(&io, &plan); submitted = 1;
         }
-        io.write(io.context, PIE_VOP2_INTR_CLR1, 0x00010001U);
-        io.write(io.context, PIE_VOP2_INTR_EN1, 0x00010001U);
-        fs_enabled = 1; fs_idle = 0;
+        fs_want(monotonic_ns());
+        if (wake_acquired) {
+            wake_acquired = 0;
+            *update = (struct gpud_display_update){ .kind = GPUD_DISPLAY_HOTPLUG, .generation = ++generation };
+            pthread_mutex_unlock(&lock);
+            return 1;
+        }
     }
     if (!sleeping && !wake_pending && completed.kind) {
         *update = completed;
@@ -415,17 +438,16 @@ int gpud_rkvop_poll(struct gpud_display_update *update)
     } else if (!sleeping && !wake_pending && vblank && sequence>=vblank_due() && sequence != last_vblank) {
         last_vblank = sequence;
         *update = (struct gpud_display_update){ .kind = GPUD_DISPLAY_VBLANK,
-            .output_id = 1, .sequence = sequence, .timestamp_ns = timestamp, .generation = 1 };
+            .output_id = 1, .sequence = sequence, .timestamp_ns = timestamp, .generation = generation };
     }
     if (update->kind) {
         update->hud_latched=!(io.read(io.context,PIE_VOP2_CFG_DONE)&(1U<<1));
         update->refresh_ns=frame_ns();
     }
-    uint64_t now = monotonic_ns(), retry = 0;
-    if (wake_pending && !sleeping) {
+    if (wake_pending && !sleeping && !running) {
         if (!standby_since) standby_since = now;
         uint64_t waited = now - standby_since;
-        retry = waited < RKVOP_WAKE_FAST_FOR_NS ? RKVOP_WAKE_RETRY_NS : RKVOP_WAKE_SLOW_NS;
+        retry_at = now + (waited < RKVOP_WAKE_FAST_FOR_NS ? RKVOP_WAKE_RETRY_NS : RKVOP_WAKE_SLOW_NS);
         if (waited >= RKVOP_WAKE_REPORT_NS && !standby_reported) {
             standby_reported = 1;
             fprintf(stderr, "pie-gpud: rkvop VP1 still in standby %llu ms after wake; commits get EBUSY, polling every %llu ms\n",
@@ -433,17 +455,29 @@ int gpud_rkvop_poll(struct gpud_display_update *update)
         }
     }
     pthread_mutex_unlock(&lock);
-    if (console) {
+    if (attempt) {
         int shown = gpud_console_shown();
         pthread_mutex_lock(&lock);
-        if (wake_count == console_wake) wake_console = 2;
+        if (wake_pending && !sleeping && wake_count == console_wake) {
+            wake_console = shown ? 0 : 2;
+            if (shown && attempt < RKVOP_CONSOLE_ATTEMPTS)
+                retry_at = console_retry_at = monotonic_ns() + (RKVOP_WAKE_RETRY_NS << (attempt - 1));
+        }
         pthread_mutex_unlock(&lock);
-        fprintf(stderr, "pie-gpud: rkvop console windows restored after wake result=%d\n", shown);
-        gpud_loop_wake(GPUD_LOOP_DISPLAY, GPUD_WAKE_DISPLAY);
-        return 0;
+        fprintf(stderr, "pie-gpud: rkvop console restore after wake attempt=%u result=%d\n", attempt, shown);
+        if (!retry_at) gpud_loop_wake(GPUD_LOOP_DISPLAY, GPUD_WAKE_DISPLAY);
     }
-    if (retry) gpud_loop_timer_set(GPUD_LOOP_DISPLAY, RKVOP_WAKE_TIMER, now + retry, wake_retry, NULL);
+    if (retry_at) gpud_loop_timer_set(GPUD_LOOP_DISPLAY, RKVOP_WAKE_TIMER, retry_at, wake_retry, NULL);
     return update->kind != 0;
+}
+int gpud_rkvop_defer_close(void)
+{
+    if (gpud_device_error(GPUD_DEVICE_DISPLAY)) return 0;
+    pthread_mutex_lock(&lock);
+    int defer = selected && panel_waking_locked();
+    if (defer) closing = 1;
+    pthread_mutex_unlock(&lock);
+    return defer;
 }
 int gpud_rkvop_close(void)
 {
@@ -451,9 +485,11 @@ int gpud_rkvop_close(void)
     pthread_mutex_lock(&lock);
     closing=1;
     int error = selected && (sleeping || wake_pending) ? -EBUSY : 0;
-    if (selected && !sleeping && !wake_pending && gpud_console_shown()) error = -EIO;
+    if (selected && !error && wake_console != 2 &&
+        (console_attempts == RKVOP_CONSOLE_ATTEMPTS || gpud_console_shown())) error = -EIO;
     if (!error) {
         pending = submitted = notify_commit = owned = acquired = vblank = closing = 0;
+        wake_acquired = wake_console = console_attempts = 0;
         memset(vblank_targets,0,sizeof(vblank_targets));
         completed.kind = 0;
         memset(current, 0, sizeof(current)); memset(queued, 0, sizeof(queued));
@@ -482,11 +518,13 @@ int gpud_rkvop_stop(void)
     }
     if (irq) { gpud_platform_irq_detach(irq); irq = NULL; }
     int error = gpud_rkvop_close();
+    pthread_mutex_lock(&lock);
+    selecting = selected = 0;
+    pthread_mutex_unlock(&lock);
     if (mapping) {
         if (IOConnectUnmapMemory64(gpud_display_connection(), memory_type, mach_task_self(), mapping)) error = -EIO;
         mapping = 0;
     }
-    selected = 0;
     return error;
 }
 
@@ -498,6 +536,7 @@ void gpud_rkvop_retired(void)
         memset(&cache[i],0,sizeof(cache[i]));
     }
     pending=submitted=notify_commit=owned=acquired=vblank=closing=wake_pending=sleeping=wake_console=0; standby_since=0; standby_reported=0;
+    wake_acquired=console_attempts=0; console_retry_at=0;
     memset(vblank_targets,0,sizeof(vblank_targets));
     completed.kind=0;
     memset(current,0,sizeof(current)); memset(queued,0,sizeof(queued));
@@ -556,7 +595,11 @@ static int rkvop_acquire(unsigned int flags)
     (void)flags;
     int error = gpud_set_graphics(1);
     pthread_mutex_lock(&lock);
-    if (!error) acquired = 1;
+    if (!error) {
+        acquired = 1;
+        wake_acquired = panel_waking_locked();
+        wake_console = 0;
+    }
     pthread_mutex_unlock(&lock);
     return error;
 }
@@ -572,7 +615,7 @@ static int rkvop_vblank_arm(unsigned int id,unsigned long long target,unsigned i
     if (wake) gpud_loop_wake(GPUD_LOOP_DISPLAY,GPUD_WAKE_DISPLAY);
     return 0;
 }
-static unsigned long long rkvop_generation(void) { return 1; }
+static unsigned long long rkvop_generation(void) { return generation; }
 const struct gpud_display_ops gpud_rkvop_display_ops = {
     .name = "rkvop", .generation=rkvop_generation, .vblank=rkvop_vblank, .vblank_arm=rkvop_vblank_arm, .evict = rkvop_evict, .outputs = gpud_rkvop_outputs, .planes = gpud_rkvop_planes,
     .check = rkvop_check_state, .commit = rkvop_commit_state, .hud_swap = gpud_rkvop_hud,

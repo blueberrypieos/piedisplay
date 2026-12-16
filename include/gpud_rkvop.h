@@ -12,5 +12,6 @@ int gpud_rkvop_outputs(unsigned int, struct gpud_display_output *, unsigned int 
 int gpud_rkvop_planes(unsigned int, struct gpud_display_plane *, unsigned int *);
 int gpud_rkvop_hud(unsigned int, unsigned int);
 int gpud_rkvop_poll(struct gpud_display_update *);
+int gpud_rkvop_defer_close(void);
 int gpud_rkvop_close(void);
 #endif

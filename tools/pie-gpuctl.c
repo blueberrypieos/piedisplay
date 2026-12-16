@@ -1,11 +1,24 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026 The Blueberry Pie OS Authors */
 #include <stdio.h>
+#include <stdlib.h>
 #include "../client/display_ipc.h"
 int main(int argc,char **argv)
 {
-    static const char usage[]="usage: pie-gpuctl planes|stats|hud [on|off|status]\n";
+    static const char usage[]="usage: pie-gpuctl planes|stats|hud [on|off|status]\n"
+        "       pie-gpuctl authorize PID\n"
+        "       Root can authorize a display owner. PID 0 clears authorization.\n";
     if (argc<2 || argc>3) { fputs(usage,stderr); return 64; }
+    if (!strcmp(argv[1],"authorize")) {
+        if (argc!=3 || argv[2][0]<'0' || argv[2][0]>'9') { fputs(usage,stderr); return 64; }
+        char *end;
+        errno=0;
+        long pid=strtol(argv[2],&end,10);
+        if (errno || *end || pid>INT32_MAX) { fputs(usage,stderr); return 64; }
+        int error=gpud_display_authorize((pid_t)pid);
+        if (error) fprintf(stderr,"pie-gpuctl: result=%d\n",error);
+        return error?1:0;
+    }
     unsigned int op=!strcmp(argv[1],"planes")?GPUD_DISPLAY_GET_RESOURCES:
         !strcmp(argv[1],"stats")?GPUD_DISPLAY_GET_STATS:!strcmp(argv[1],"hud")?GPUD_DISPLAY_HUD_GET:0;
     if (!op || (argc==3 && op!=GPUD_DISPLAY_HUD_GET)) { fputs(usage,stderr); return 64; }

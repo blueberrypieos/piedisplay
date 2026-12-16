@@ -1,3 +1,24 @@
+piedisplay (2) blueberry-pie-os; urgency=medium
+
+  * Only root and the process that root authorizes can acquire the display.
+  * Add pie-gpuctl authorize PID and a client call for pie-login.
+  * The GPU service allows 16384 buffers per session. A request still
+    names at most 256.
+  * Allow a later Mali power-on when suspend leaves the GPU off.
+  * Cancel Mali power-on requests when the daemon or GPU worker stops.
+  * Retry a failed rkvop console restore up to three times per wake.
+  * Catch up rkvop vblank before enabling frame interrupts after wake.
+  * Notify clients that acquire rkvop during wake when the panel is ready.
+    Restore the console if the client exits during wake.
+  * The GPU service allows 16384 shared GPU objects, with piegfx 3.
+  * Add pie-gpud-gputest bolimit. It tests the request and session buffer
+    limits with a second session.
+  * Charge one 16 KiB page per Panfrost heap against the session byte limit.
+  * Map imported GPU buffers when a driver accesses their contents.
+  * Speed up buffer release and session close for large GPU workloads.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 15 Dec 2026 05:04:24 +0000
+
 piedisplay (1) blueberry-pie-os; urgency=medium
 
   * piedisplay 1

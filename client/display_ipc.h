@@ -16,11 +16,7 @@ union display_reply { struct gpud_display_reply base; struct gpud_display_output
     struct gpud_display_vblank_reply vblank; };
 static inline void display_request(struct gpud_display_request *r,unsigned int opcode)
 {
-    memset(r,0,sizeof(*r)); r->version=GPUD_DISPLAY_VERSION; r->opcode=opcode;
-    r->body.msgh_descriptor_count=GPUD_DISPLAY_PORTS;
-    for (unsigned int i=0;i<GPUD_DISPLAY_PORTS;i++) {
-        r->ports[i].type=MACH_MSG_PORT_DESCRIPTOR; r->ports[i].disposition=MACH_MSG_TYPE_COPY_SEND;
-    }
+    gpud_display_request_init(r,opcode);
 }
 static inline size_t display_reply_size(unsigned int opcode,unsigned int result)
 {
@@ -38,23 +34,12 @@ static inline size_t display_reply_size(unsigned int opcode,unsigned int result)
 static inline int display_call(struct display_client *c,struct gpud_display_request *r,union display_reply *reply)
 {
     if (c->dead) return -ECONNRESET;
-    mach_port_t response=0;
-    if (mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&response)) return -EIO;
     r->request_id=++c->request; r->generation=c->generation;
-    r->header=(mach_msg_header_t){.msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,MACH_MSG_TYPE_MAKE_SEND_ONCE)|MACH_MSGH_BITS_COMPLEX,
-        .msgh_size=sizeof(*r),.msgh_remote_port=c->session?c->session:c->service,.msgh_local_port=response,.msgh_id=GPUD_DISPLAY_REQUEST_ID};
-    kern_return_t error=mach_msg(&r->header,MACH_SEND_MSG|MACH_SEND_TIMEOUT,sizeof(*r),0,MACH_PORT_NULL,5000,MACH_PORT_NULL);
     struct { union display_reply reply; mach_msg_max_trailer_t trailer; } message={0};
-    if (!error) error=mach_msg(&message.reply.base.header,MACH_RCV_MSG|MACH_RCV_TIMEOUT,0,sizeof(message),response,5000,MACH_PORT_NULL);
-    mach_port_mod_refs(mach_task_self(),response,MACH_PORT_RIGHT_RECEIVE,-1);
-    if (error) return -EIO;
     struct gpud_display_reply *b=&message.reply.base;
-    int valid=b->header.msgh_id==GPUD_DISPLAY_REPLY_ID && b->header.msgh_size>=sizeof(*b) &&
-        (b->header.msgh_bits&MACH_MSGH_BITS_COMPLEX) && b->body.msgh_descriptor_count==1 &&
-        b->session.type==MACH_MSG_PORT_DESCRIPTOR && b->version==GPUD_DISPLAY_VERSION &&
-        b->opcode==r->opcode && b->request_id==r->request_id &&
-        b->header.msgh_size==display_reply_size(b->opcode,b->result);
-    if (!valid) { mach_msg_destroy(&b->header); return -EIO; }
+    int error=gpud_display_exchange(c->session?c->session:c->service,r,b,sizeof(message));
+    if (error) return error;
+    if (b->header.msgh_size!=display_reply_size(b->opcode,b->result)) { mach_msg_destroy(&b->header); return -EIO; }
     if (!b->result && r->opcode==GPUD_DISPLAY_ACQUIRE) {
         if (!MACH_PORT_VALID(b->session.name) || b->session.disposition!=MACH_MSG_TYPE_PORT_SEND) {
             mach_msg_destroy(&b->header); return -EIO;

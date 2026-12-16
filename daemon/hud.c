@@ -50,8 +50,9 @@ static void dispose(struct hud_output *o)
 static int blank(IOSurfaceRef surface)
 {
     if (IOSurfaceLock(surface,0,NULL)) return -EIO;
-    memset(IOSurfaceGetBaseAddress(surface),0,IOSurfaceGetAllocSize(surface));
-    return IOSurfaceUnlock(surface,0,NULL)?-EIO:0;
+    void *pixels=IOSurfaceGetBaseAddress(surface);
+    if (pixels) memset(pixels,0,IOSurfaceGetAllocSize(surface));
+    return IOSurfaceUnlock(surface,0,NULL) || !pixels?-EIO:0;
 }
 static int wipe(struct hud_output *o)
 {
@@ -220,8 +221,10 @@ void gpud_hud_tick(void)
         IOSurfaceRef back=o->surfaces[o->front^1U];
         if (IOSurfaceLock(back,0,NULL)) continue;
         int error=0;
-        if (enabled) error=gpud_hud_draw(IOSurfaceGetBaseAddress(back),o->width,o->height,(unsigned int)IOSurfaceGetBytesPerRow(back),text);
-        else memset(IOSurfaceGetBaseAddress(back),0,IOSurfaceGetAllocSize(back));
+        void *pixels=IOSurfaceGetBaseAddress(back);
+        if (!pixels) error=-EIO;
+        else if (enabled) error=gpud_hud_draw(pixels,o->width,o->height,(unsigned int)IOSurfaceGetBytesPerRow(back),text);
+        else memset(pixels,0,IOSurfaceGetAllocSize(back));
         if (IOSurfaceUnlock(back,0,NULL) || error) continue;
         memcpy(o->text,text,sizeof(text)); o->next_visible=enabled; o->prepared=1;
     }

@@ -2,7 +2,8 @@
 /* Copyright (c) 2026 The Blueberry Pie OS Authors */
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CFNumber.h>
-#include <IOSurface/IOSurfaceRef.h>
+#include <IOSurface/IOSurfaceUserClientABI.h>
+#include <mach/mach_vm.h>
 #include "gpud_display_backend.h"
 #include "gpud_gpu_memory.h"
 #include "gpud_gpu_backend.h"
@@ -34,35 +35,8 @@ _Static_assert(kPIEGfxABIVersion == 1U, "PIEGfx ABI 1 required");
 
 #include "io_scope.inc"
 
-#define GPUD_REACH_SESSIONS 4U
-struct memory {
-    struct memory *next;
-    struct gpud_gpu_span_cursor dma_cursor;
-    void *va;
-    uint64_t length, address, retry_at, accounted;
-    PIEGfxMemoryInfo info;
-    unsigned int maps;
-    int kind, deferred, releasing, rpc_only, mapping_live, gpu_exposed, gpu_held, cached_table, native_retired;
-    int gpu_proved, display_busy, as_release, reach_all;
-    unsigned int identity, busy_tries, gpu_maps, reach_count;
-    unsigned long long reach[GPUD_REACH_SESSIONS];
-    struct gpud_gpu_segment *segments;
-    IOSurfaceRef surface;
-    unsigned int console_width, console_height, console_stride;
-    PIEGfxRegion region;
-    void *mapping;
-    uint64_t mapping_length, reads, writes;
-    unsigned long long retire_mark;
-    void (*retired)(void *);
-    void *retired_context;
-    const void *retired_owner;
-    struct memory_charge *charges;
-};
-struct memory_charge {
-    struct memory_charge *next;
-    struct gpud_gpu_account *account;
-    unsigned long long bytes;
-};
+#include "memory_index.inc"
+
 pthread_mutex_t gpud_memory_lock = PTHREAD_MUTEX_INITIALIZER;
 #define memory_lock gpud_memory_lock
 static pthread_mutex_t scanout_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -70,7 +44,6 @@ static pthread_mutex_t mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread struct gpud_io_timing io_timing;
 void gpud_io_timing_reset(void) { memset(&io_timing, 0, sizeof(io_timing)); }
 void gpud_io_timing_get(struct gpud_io_timing *timing) { *timing = io_timing; }
-static struct memory *memories;
 #define GPUD_GPU_DMA_MASK_DEFAULT ((1ULL<<30)-1)
 static unsigned long long gpu_dma_mask=GPUD_GPU_DMA_MASK_DEFAULT;
 static int gpu_target(unsigned int target) { return target==kPIEGfxTargetV3D || target==kPIEGfxTargetMali; }
@@ -363,15 +336,20 @@ static int register_memory(struct memory *m)
     if (m->length > UINT64_MAX - 16383)
         return -1;
     uint64_t span = (m->length + 16383) & ~16383ULL;
+    if (m->segments) {
+        m->bus_ranges=calloc(m->info.segmentCount,sizeof(*m->bus_ranges));
+        if (!m->bus_ranges) return -1;
+    }
     pthread_mutex_lock(&memory_lock);
     if (next_address > UINT64_MAX - span || next_address + span > UINT64_MAX - 16384) {
         pthread_mutex_unlock(&memory_lock);
+        free(m->bus_ranges);
+        m->bus_ranges=NULL;
         return -1;
     }
     m->address = next_address;
     next_address += span + 16384;
-    m->next = memories;
-    memories = m;
+    memory_link(m);
     pthread_mutex_unlock(&memory_lock);
     return 0;
 }
@@ -395,6 +373,135 @@ static struct memory *allocate_software(size_t length)
         return NULL;
     }
     return m;
+}
+
+static io_connect_t surface_client;
+
+static void surface_drop(unsigned int id)
+{
+    uint64_t input=id;
+    kern_return_t error=IOConnectCallScalarMethod(surface_client,kIOSurfaceABIRelease,&input,1,NULL,NULL);
+    if (error) {
+        fprintf(stderr,"pie-gpud: surface release id=%u result=%#x expected=0\n",id,error);
+        __atomic_add_fetch(&memory_errors,1,__ATOMIC_RELAXED);
+    }
+}
+
+static int surface_hold(unsigned int port,IOSurfaceABIInfo *info)
+{
+    if (!port) return -EINVAL;
+    pthread_mutex_lock(&mapping_lock);
+    if (!surface_client) {
+        io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching(kIOSurfaceRootServiceClass));
+        if (service) {
+            io_connect_t client=0;
+            if (!IOServiceOpen(service,mach_task_self(),0,&client)) surface_client=client;
+            IOObjectRelease(service);
+        }
+    }
+    io_connect_t client=surface_client;
+    pthread_mutex_unlock(&mapping_lock);
+    if (!client) return -EIO;
+    uint64_t input=port;
+    size_t size=sizeof(*info);
+    *info=(IOSurfaceABIInfo){0};
+    kern_return_t error=IOConnectCallMethod(client,kIOSurfaceABILookupPort,&input,1,NULL,0,NULL,NULL,info,&size);
+    if (error) return error==kIOReturnNoMemory?-ENOMEM:error==kIOReturnNoResources?-ENOSPC:-EINVAL;
+    if (size!=sizeof(*info) || !info->id || info->geometry.version!=kIOSurfaceABIVersion) {
+        if (info->id) surface_drop(info->id);
+        return -EIO;
+    }
+    return 0;
+}
+
+static int surface_unmap(struct memory *m)
+{
+    mach_vm_address_t address=(mach_vm_address_t)m->mapping;
+    kern_return_t error=m->surface_pool?mach_vm_deallocate(mach_task_self(),address,m->mapping_length):
+        IOConnectUnmapMemory64(surface_client,m->identity,mach_task_self(),address);
+    if (error) {
+        fprintf(stderr,"pie-gpud: surface unmap id=%u result=%#x expected=0\n",m->identity,error);
+        __atomic_add_fetch(&memory_errors,1,__ATOMIC_RELAXED);
+        return -EIO;
+    }
+    memory_va(m,NULL);
+    m->mapping_live=0;
+    m->mapping=NULL;
+    m->mapping_length=0;
+    return 0;
+}
+
+static int surface_map(struct memory *m)
+{
+    if (m->va) return 0;
+    if (m->mapping_live && surface_unmap(m)) return -EIO;
+    mach_vm_address_t address=0;
+    mach_vm_size_t length=0;
+    uint32_t count=2;
+    kern_return_t error;
+    if (m->surface_pool) {
+        uint64_t input[]={m->identity,0},out[2]={0};
+        error=IOConnectCallScalarMethod(surface_client,kIOSurfaceABIMap,input,2,out,&count);
+        address=out[0];
+        length=count==2 ? out[1] : m->length;
+    } else {
+        error=IOConnectMapMemory64(surface_client,m->identity,mach_task_self(),&address,&length,kIOMapAnywhere);
+    }
+    if (error) return error==kIOReturnNoMemory?-ENOMEM:-EIO;
+    if (!address) return -EIO;
+    m->mapping_live=1;
+    m->mapping=(void *)address;
+    m->mapping_length=length;
+    if (count!=2 || (address&16383) || length!=m->length) {
+        surface_unmap(m);
+        return -EIO;
+    }
+    memory_va(m,m->mapping);
+    return 0;
+}
+
+static kern_return_t surface_lock_method(struct memory *m,unsigned int method)
+{
+    uint64_t input[]={m->identity,0},seed;
+    uint32_t count=1;
+    return IOConnectCallScalarMethod(surface_client,method,input,2,&seed,&count);
+}
+
+static int surface_cpu_begin(struct memory *m)
+{
+    if (!m || !m->identity || m->deferred || m->releasing) return -EINVAL;
+    if (m->maps==UINT_MAX) return -EOVERFLOW;
+    if (!m->maps) {
+        int error=surface_map(m);
+        if (error) return error;
+        kern_return_t result=surface_lock_method(m,kIOSurfaceABILock);
+        if (!result) {
+            PIEGfxSyncBufferRequest request={m->info.handle,kPIEGfxSyncInvalidate,0,m->length};
+            result=IOConnectCallStructMethod(connection,kPIEGfxSyncBuffer,&request,sizeof(request),NULL,NULL);
+            if (result) surface_lock_method(m,kIOSurfaceABIUnlock);
+        }
+        if (result) {
+            if (!m->keep_va) surface_unmap(m);
+            return -EIO;
+        }
+    }
+    m->maps++;
+    return 0;
+}
+
+static void surface_cpu_end(struct memory *m)
+{
+    if (!m || !m->identity || !m->maps) gpud_platform_panic("pie-gpud: unbalanced CPU surface access");
+    if (--m->maps) return;
+    PIEGfxSyncBufferRequest request={m->info.handle,kPIEGfxSyncClean,0,m->length};
+    kern_return_t error=IOConnectCallStructMethod(connection,kPIEGfxSyncBuffer,&request,sizeof(request),NULL,NULL);
+    kern_return_t unlocked=surface_lock_method(m,kIOSurfaceABIUnlock);
+    if (!error) error=unlocked;
+    if (error) {
+        fprintf(stderr,"pie-gpud: GPU CPU surface unlock result=%#x expected=0 handle=%u\n",error,m->info.handle);
+        if (error!=kIOReturnNotReady) __atomic_add_fetch(&memory_errors,1,__ATOMIC_RELAXED);
+    }
+    if (!m->keep_va) surface_unmap(m);
 }
 
 #include "release.inc"
@@ -544,8 +651,7 @@ fail:
     if (handle) {
         m->va = NULL;
         pthread_mutex_lock(&memory_lock);
-        m->next = memories;
-        memories = m;
+        memory_link(m);
         release_memory_locked(m);
         pthread_mutex_unlock(&memory_lock);
     } else {
@@ -625,8 +731,8 @@ void gpud_platform_free_pages(void *va, unsigned long size)
     if (!va)
         return;
     pthread_mutex_lock(&memory_lock);
-    struct memory *m;
-    for (m = memories; m && m->va != va; m = m->next) {}
+    struct memory_range *r=range_find(&virtual_index,(uintptr_t)va,1);
+    struct memory *m=r?r->owner:NULL;
     pthread_mutex_unlock(&memory_lock);
     if (!m)
         gpud_platform_panic("pie-gpud: unknown process page allocation");
@@ -637,13 +743,8 @@ uint64_t gpud_platform_kvtophys(const void *va)
 {
     uint64_t result = 0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next) {
-        uintptr_t offset = (uintptr_t)va - (uintptr_t)m->va;
-        if (m->va && offset < m->length) {
-            result = m->address + offset;
-            break;
-        }
-    }
+    struct memory_range *r=range_find(&virtual_index,(uintptr_t)va,0);
+    if (r) result=r->owner->address+((uintptr_t)va-r->start);
     pthread_mutex_unlock(&memory_lock);
     return result;
 }
@@ -700,19 +801,21 @@ void *gpud_platform_map_phys(uint64_t address, unsigned long length, void **hand
     pthread_rwlock_rdlock(&register_access);
     pthread_mutex_lock(&mapping_lock);
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next) {
+    struct memory *m=memory_at(address);
+    if (m) {
         uint64_t offset = address - m->address;
         if (!(m->info.handle || m->kind == 1) || !length || offset >= m->length || length > m->length - offset)
-            continue;
+            goto out;
         if (gpu_region(m)) {
-            if (!gpu_registers_live || gpud_gpu_device_error()) break;
+            if (!gpu_registers_live || gpud_gpu_device_error()) goto out;
             if (!m->va) {
-                m->va=mmap(NULL,(m->length+16383)&~16383ULL,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
-                if (m->va==MAP_FAILED) { m->va=NULL; break; }
+                void *va=mmap(NULL,(m->length+16383)&~16383ULL,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
+                if (va==MAP_FAILED) goto out;
+                memory_va(m,va);
             }
             if (gpu_map_region(m)) {
-                if (!m->mapping_live && !m->maps) { munmap(m->va,(m->length+16383)&~16383ULL); m->va=NULL; }
-                break;
+                if (!m->mapping_live && !m->maps) { munmap(m->va,(m->length+16383)&~16383ULL); memory_va(m,NULL); }
+                goto out;
             }
         } else if (m->kind == 1 && !m->va) {
             pthread_mutex_unlock(&memory_lock);
@@ -737,17 +840,22 @@ void *gpud_platform_map_phys(uint64_t address, unsigned long length, void **hand
                 if (mapping == MAP_FAILED) mapping = NULL;
             }
             pthread_mutex_lock(&memory_lock);
-            if (!mapping) break;
+            if (!mapping) goto out;
             m->mapping_live=1;
             m->mapping = mapping;
             m->mapping_length = mapping_length;
-            m->va = (char *)mapping + (((m->region.flags & kPIEGfxRegionMappable) && !m->rpc_only) ? m->region.mappingOffset : 0);
+            memory_va(m,(char *)mapping + (((m->region.flags & kPIEGfxRegionMappable) && !m->rpc_only) ? m->region.mappingOffset : 0));
         }
-        m->maps++;
+        if (m->identity) {
+            if (surface_cpu_begin(m)) goto out;
+        } else {
+            if (!m->va) goto out;
+            m->maps++;
+        }
         *handle = m;
         result = (char *)m->va + offset;
-        break;
     }
+out:
     pthread_mutex_unlock(&memory_lock);
     pthread_mutex_unlock(&mapping_lock);
     pthread_rwlock_unlock(&register_access);
@@ -765,12 +873,13 @@ void gpud_platform_unmap_phys(void *handle)
         fprintf(stderr, "pie-gpud: invalid logical unmap handle=%p maps=0 expected positive\n", handle);
         gpud_platform_panic("pie-gpud: invalid logical unmap");
     }
-    m->maps--;
+    if (m->identity) surface_cpu_end(m);
+    else m->maps--;
     if (gpu_region(m) && !m->maps && m->va) {
         int error=gpu_unmap_region(m);
         if (!error && munmap(m->va,(m->length+16383)&~16383ULL)) error=-EIO;
         if (error) { m->maps++; __atomic_add_fetch(&memory_errors,1,__ATOMIC_RELAXED); }
-        else m->va=NULL;
+        else memory_va(m,NULL);
     } else if (m->kind == 1 && !m->maps && m->mapping) {
         pthread_mutex_unlock(&memory_lock);
         int error;
@@ -785,7 +894,7 @@ void gpud_platform_unmap_phys(void *handle)
             __atomic_add_fetch(&memory_errors, 1, __ATOMIC_RELAXED);
             m->maps++;
         } else {
-            m->mapping = m->va = NULL;
+            m->mapping=NULL; memory_va(m,NULL);
         }
     }
     pthread_mutex_unlock(&memory_lock);
@@ -796,17 +905,22 @@ int gpud_platform_dma_address(uint64_t address, uint64_t *bus)
 {
     int found = 0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next)
-        if (m->info.handle && address - m->address < m->length) {
-            uint64_t offset = address - m->address;
-            if (m->segments) {
-                for (unsigned int i = 0; i < m->info.segmentCount; i++) {
-                    if (offset < m->segments[i].length) { *bus = m->segments[i].bus + offset; found = 1; break; }
-                    offset -= m->segments[i].length;
-                }
-            } else { *bus = m->info.busAddress + offset; found = 1; }
-            break;
+    struct memory *m=memory_at(address);
+    if (m && m->info.handle) {
+        uint64_t offset=address-m->address;
+        struct memory_range *r=&m->bus;
+        if (m->bus_ranges) {
+            unsigned int lo=0,hi=m->info.segmentCount;
+            while (hi-lo>1) {
+                unsigned int mid=lo+(hi-lo)/2;
+                if (m->bus_ranges[mid].offset<=offset) lo=mid;
+                else hi=mid;
+            }
+            r=&m->bus_ranges[lo];
         }
+        *bus=r->start+(offset-r->offset);
+        found=1;
+    }
     pthread_mutex_unlock(&memory_lock);
     if (!found)
         fprintf(stderr, "pie-gpud: DMA of process pages unavailable\n");
@@ -816,19 +930,10 @@ int gpud_platform_cpu_address(uint64_t bus, uint64_t *address)
 {
     int found = 0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m && !found; m = m->next) {
-        if (!m->info.handle) continue;
-        if (m->segments) {
-            uint64_t offset = 0;
-            for (unsigned int i = 0; i < m->info.segmentCount; i++) {
-                if (bus - m->segments[i].bus < m->segments[i].length) {
-                    *address = m->address + offset + bus - m->segments[i].bus; found = 1; break;
-                }
-                offset += m->segments[i].length;
-            }
-        } else if (bus - m->info.busAddress < m->length) {
-            *address = m->address + bus - m->info.busAddress; found = 1;
-        }
+    struct memory_range *r=range_find(&bus_index,bus,0);
+    if (r) {
+        *address=r->owner->address+r->offset+(bus-r->start);
+        found=1;
     }
     pthread_mutex_unlock(&memory_lock);
     return found;
@@ -840,8 +945,8 @@ int gpud_gpu_validate_dma(unsigned long long address,unsigned long long bus,unsi
     uint64_t owned=0,offset=0;
     struct gpud_gpu_span_failure failure={0,bus,length,~0ULL,0,0};
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m=memories;m;m=m->next) {
-        if (!m->info.handle || address-m->address>=m->length) continue;
+    struct memory *m=memory_at(address);
+    if (m && m->info.handle) {
         handle=m->info.handle; target=m->info.target; owned=m->length; offset=address-m->address;
         kind=m->kind;
         pending=m->deferred || m->releasing;
@@ -851,7 +956,6 @@ int gpud_gpu_validate_dma(unsigned long long address,unsigned long long bus,unsi
             gpud_gpu_address_fits(bus,length,gpud_gpu_dma_mask()) &&
             gpud_gpu_span_check_cursor(segments,m->segments?m->info.segmentCount:1,m->length,offset,bus,length,&failure,&m->dma_cursor);
         if (valid) m->gpu_exposed=1;
-        break;
     }
     pthread_mutex_unlock(&memory_lock);
     if (!valid) {
@@ -867,7 +971,7 @@ int gpud_platform_dma_reach(const char *path,uint64_t *reach)
 {
     *reach=0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m=memories;m;m=m->next) if (m->kind==1 && !strcmp(m->region.nodePath,path)) {
+    for (struct memory *m=*region_bucket(path);m;m=m->path_next) if (!strcmp(m->region.nodePath,path)) {
         PIEGfxTarget target;
         if (gpud_target((m->region.roles&kPIEGfxRoleGPU)?active_gpu_target():display_target(),&target))
             *reach=target.dmaAddressMask;
@@ -881,12 +985,11 @@ void gpud_platform_cache_flush_phys(uint64_t address,unsigned long length)
     if (!length) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return; }
     int error=0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m=memories;m;m=m->next) {
-        if (!m->info.handle || address<m->address || address-m->address>=m->length) continue;
+    struct memory *m=memory_at(address);
+    if (m && m->info.handle) {
         PIEGfxSyncBufferRequest request={m->info.handle,kPIEGfxSyncClean,address-m->address,length};
         if (length>m->length-request.offset || IOConnectCallStructMethod(gpud_connection_for_target(m->info.target),
             kPIEGfxSyncBuffer,&request,sizeof(request),NULL,NULL)) error=-EIO;
-        break;
     }
     pthread_mutex_unlock(&memory_lock);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -926,13 +1029,17 @@ static void native_memory_closed(int error)
 {
     pthread_mutex_lock(&memory_lock);
     console_memory=NULL;
-    for (struct memory *m=memories;m;) {
+    struct memory_walk walk;
+    walk_begin(&walk,0);
+    while (walk.current) {
+        struct memory *m=walk.current;
+        walk.current=m->next;
         if (m->kind!=1 && m->info.handle && !gpu_target(m->info.target)) {
             m->native_retired=error?-1:1; m->retry_at=UINT64_MAX;
-            if (!error && !m->maps && (m->deferred || m->kind==2)) { forget_memory(m); m=memories; continue; }
+            if (!error && !m->maps && (m->deferred || m->kind==2)) forget_memory(m);
         }
-        m=m->next;
     }
+    walk_end(&walk);
     pthread_mutex_unlock(&memory_lock);
 }
 static int close_native_client(io_connect_t client)
@@ -953,6 +1060,23 @@ static int close_native_client(io_connect_t client)
     return native_release_error;
 }
 int gpud_native_display_result(void) { return native_release_error; }
+static int retry_surface_unmaps(void)
+{
+    pthread_mutex_lock(&memory_lock);
+    struct memory_walk walk;
+    walk_begin(&walk,1);
+    while (walk.current) {
+        struct memory *m=walk.current;
+        walk.current=m->pending_next;
+        if (m->identity && !m->info.handle && !m->releasing && m->mapping_live) forget_memory(m);
+    }
+    walk_end(&walk);
+    int pending=0;
+    for (struct memory *m=memories;m;m=m->next)
+        if (m->identity && m->mapping_live) { pending=1; break; }
+    pthread_mutex_unlock(&memory_lock);
+    return pending;
+}
 int gpud_disconnect(void)
 {
     gpud_irq_stop(); gpud_region_counts(); gpud_regions_fini();
@@ -960,6 +1084,7 @@ int gpud_disconnect(void)
     mali_spaces_set(0);
     if (connection) { gpud_device_untrack(connection); IOServiceClose(connection); }
     gpud_bootfb_stop();
+    if (surface_client && !retry_surface_unmaps()) { IOServiceClose(surface_client); surface_client=0; }
     connection=display_connection=0;
     memset(role_infos,0,sizeof(role_infos)); memset(&device_info,0,sizeof(device_info));
     return error;
@@ -980,10 +1105,10 @@ int gpud_native_display_release(void)
 static void regions_abort_role(unsigned int roles)
 {
     pthread_mutex_lock(&memory_lock);
-    struct memory *m=memories;
+    struct memory *m=regions;
     while (m) {
-        struct memory *next=m->next;
-        if (m->kind==1 && m->region.roles==roles) forget_memory(m);
+        struct memory *next=m->region_next;
+        if (m->region.roles==roles) forget_memory(m);
         m=next;
     }
     pthread_mutex_unlock(&memory_lock);
@@ -1013,8 +1138,8 @@ int gpud_regions_init(void) { return 0; }
 int gpud_platform_mem_range(const char *path, int index, uint64_t *address, uint64_t *length)
 {
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next)
-        if (m->kind == 1 && m->region.regIndex == (unsigned int)index && !strcmp(m->region.nodePath, path)) {
+    for (struct memory *m = *region_bucket(path); m; m = m->path_next)
+        if (m->region.regIndex == (unsigned int)index && !strcmp(m->region.nodePath, path)) {
             *address = m->address;
             *length = m->length;
             pthread_mutex_unlock(&memory_lock);
@@ -1025,7 +1150,7 @@ int gpud_platform_mem_range(const char *path, int index, uint64_t *address, uint
 }
 void gpud_region_counts(void)
 {
-    for (struct memory *m = memories; m; m = m->next)
+    for (struct memory *m = regions; m; m = m->region_next)
         if (m->kind == 1)
             fprintf(stderr, "pie-gpud: region=%u path=%s reg=%u physical=%#llx register_reads=%llu register_writes=%llu mode=%s\n",
                 m->region.index, m->region.nodePath, m->region.regIndex, m->region.physicalBase,
@@ -1060,13 +1185,13 @@ int gpud_gpu_mappings(unsigned int powered)
     pthread_mutex_lock(&mapping_lock);
     pthread_mutex_lock(&memory_lock);
     gpu_registers_live=0;
-    for (struct memory *m=memories;m;m=m->next) {
+    for (struct memory *m=regions;m;m=m->region_next) {
         if (!gpu_region(m) || !m->va) continue;
         int result=powered?gpu_map_region(m):gpu_unmap_region(m);
         if (result && !error) error=result;
         if (result && powered) break;
     }
-    if (powered && error) for (struct memory *m=memories;m;m=m->next)
+    if (powered && error) for (struct memory *m=regions;m;m=m->region_next)
         if (gpu_region(m)) gpu_unmap_region(m);
     gpu_registers_live=powered && !error;
     pthread_mutex_unlock(&memory_lock); pthread_mutex_unlock(&mapping_lock);
@@ -1082,14 +1207,10 @@ void gpud_gpu_registers_transition(int active)
 }
 static struct memory *io_memory(const volatile void *address, size_t count)
 {
-    for (struct memory *m = memories; m; m = m->next) {
-        uintptr_t offset = (uintptr_t)address - (uintptr_t)m->va;
-        if (m->kind == 1 && m->va && offset < m->length) {
-            if (count > m->length - offset) gpud_platform_panic("pie-gpud: MMIO access exceeds region");
-            return m;
-        }
-    }
-    return NULL;
+    struct memory_range *r=range_find(&virtual_index,(uintptr_t)address,0);
+    if (!r || r->owner->kind!=1) return NULL;
+    if (count>r->length-((uintptr_t)address-r->start)) gpud_platform_panic("pie-gpud: MMIO access exceeds region");
+    return r->owner;
 }
 struct io_access {
     uint64_t offset;
@@ -1305,7 +1426,7 @@ static int console_read(unsigned int region, uint64_t offset, unsigned int count
 {
     PIEGfxReadRegistersRequest request = { region, count, offset };
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next)
+    for (struct memory *m = regions; m; m = m->region_next)
         if (m->kind == 1 && m->region.index == region) { m->reads++; break; }
     pthread_mutex_unlock(&memory_lock);
     memset(values, 0, sizeof(*values));
@@ -1346,7 +1467,7 @@ static void trace_release_refusal(const PIEGfxMemoryInfo *info)
     PIEGfxRegion region = {0};
     char owner[kPIEGfxPathSize] = "";
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next) {
+    for (struct memory *m = regions; m; m = m->region_next) {
         if (m->kind != 1 || m->region.regIndex) continue;
         if (!region.length && strstr(m->region.compatible, "-hvs")) region = m->region;
         if (!owner[0] && gpu_target(info->target) &&
@@ -1428,7 +1549,7 @@ int gpud_console_acquire_live(struct gpud_framebuffer *fb, unsigned long long *b
 {
     PIEGfxRegion region = {0};
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m = memories; m; m = m->next)
+    for (struct memory *m = regions; m; m = m->region_next)
         if (m->kind == 1 && !m->region.regIndex && strstr(m->region.compatible, "-hvs")) {
             region = m->region;
             break;
@@ -1621,7 +1742,9 @@ int gpud_console_buffer(unsigned int width, unsigned int height, struct gpud_fra
             if (!error) IOConnectUnmapMemory64(display_connection, kPIEGfxBufferBase + m->info.handle, mach_task_self(), address);
             return -1;
         }
-        m->va = (void *)address;
+        pthread_mutex_lock(&memory_lock);
+        memory_va(m,(void *)address);
+        pthread_mutex_unlock(&memory_lock);
     }
     *fb = (struct gpud_framebuffer){ .address = m->address, .length = m->length,
         .width = width, .height = height, .stride = m->console_stride, .pixels = m->va };
@@ -1678,27 +1801,25 @@ int gpud_set_graphics(int graphics)
 int gpud_surface_lookup(unsigned int port, struct gpud_surface *surface)
 {
     *surface = (struct gpud_surface){0};
-    IOSurfaceRef object = IOSurfaceLookupFromMachPort(port);
-    if (!object) return -EINVAL;
-    uint64_t width = IOSurfaceGetWidth(object), height = IOSurfaceGetHeight(object);
-    uint64_t pitch = IOSurfaceGetBytesPerRow(object), length = IOSurfaceGetAllocSize(object);
-    uint32_t format = IOSurfaceGetPixelFormat(object);
-    void *pixels = IOSurfaceGetBaseAddress(object);
-    int error = 0;
+    IOSurfaceABIInfo info;
+    int error=surface_hold(port,&info);
+    if (error) return error;
+    surface_drop(info.id);
+    const IOSurfaceABIGeometry *g=&info.geometry;
+    uint64_t width=g->width, height=g->height, pitch=g->bytesPerRow, length=g->allocSize;
+    uint32_t format=g->pixelFormat;
     unsigned int bpe=format==0x52473136U?2:4;
-    if (IOSurfaceGetPlaneCount(object) || IOSurfaceGetBytesPerElement(object) != bpe ||
-        IOSurfaceGetElementWidth(object) != 1 || IOSurfaceGetElementHeight(object) != 1 ||
+    if (g->planeCount || g->offset || g->bytesPerElement != bpe ||
+        g->elementWidth != 1 || g->elementHeight != 1 ||
         (format != 0x58523234U && format != 0x41523234U && format != 0x42475241U && format != 0x52473136U) || !width || !height || width > 16384 || height > 16384 ||
         pitch < width * bpe || pitch > UINT32_MAX || pitch % 64 ||
         pitch * height > kPIEGfxClientMemoryLimit ||
-        length < ((pitch * height + 16383) & ~16383ULL) || length % 16384 || length > kPIEGfxClientMemoryLimit ||
-        !pixels || (uintptr_t)pixels % 16384) error = -EINVAL;
+        length < ((pitch * height + 16383) & ~16383ULL) || length % 16384 || length > kPIEGfxClientMemoryLimit) error = -EINVAL;
     if (!error) *surface = (struct gpud_surface){ .length = length,
         .width = (unsigned int)width, .height = (unsigned int)height, .pitch = (unsigned int)pitch,
-        .format = format == 0x41523234U || format == 0x42475241U ? 0x34325241U : format == 0x52473136U ? 0x36314752U : 0x34325258U, .identity = IOSurfaceGetID(object) };
-    if (error) fprintf(stderr, "pie-gpud: rejected surface width=%llu height=%llu pitch=%llu format=%#x bytes=%llu base=%p expected linear XR24, AR24, BGRA or RG16, offset=0, pitch aligned=64, bytes at least rounded pitch*height\n",
-        (unsigned long long)width, (unsigned long long)height, (unsigned long long)pitch, format, (unsigned long long)length, pixels);
-    CFRelease(object);
+        .format = format == 0x41523234U || format == 0x42475241U ? 0x34325241U : format == 0x52473136U ? 0x36314752U : 0x34325258U, .identity = info.id };
+    if (error) fprintf(stderr, "pie-gpud: rejected surface width=%llu height=%llu pitch=%llu format=%#x bytes=%llu expected linear XR24, AR24, BGRA or RG16, offset=0, pitch aligned=64, bytes at least rounded pitch*height\n",
+        (unsigned long long)width, (unsigned long long)height, (unsigned long long)pitch, format, (unsigned long long)length);
     return error;
 }
 int gpud_surface_pin(unsigned int port, struct gpud_surface *surface)
@@ -1722,8 +1843,7 @@ int gpud_surface_pin(unsigned int port, struct gpud_surface *surface)
     int registered = register_memory(m) == 0;
     if (!registered) {
         pthread_mutex_lock(&memory_lock);
-        m->next = memories;
-        memories = m;
+        memory_link(m);
         pthread_mutex_unlock(&memory_lock);
     }
     if (!registered || size != sizeof(m->info) || m->info.version != device_info.version || m->info.size != sizeof(m->info) ||
@@ -1818,29 +1938,25 @@ static int gpu_import_error(int result)
     if (result==kIOReturnNoResources) return -ENOSPC;
     return result==kIOReturnNoMemory ? -ENOMEM : -EINVAL;
 }
-int gpud_gpu_memory_import(unsigned int port, struct gpud_gpu_memory *memory)
+int gpud_gpu_memory_import_dma(unsigned int port, struct gpud_gpu_memory *memory)
 {
     *memory = (struct gpud_gpu_memory){0};
-    IOSurfaceRef object = IOSurfaceLookupFromMachPort(port);
-    if (!object) return -EINVAL;
-    uint64_t length = IOSurfaceGetAllocSize(object);
-    void *pixels = IOSurfaceGetBaseAddress(object);
-    if (!length || length > kPIEGfxClientMemoryLimit ||
-        (length & 16383) || !pixels || ((uintptr_t)pixels & 16383)) {
-        fprintf(stderr, "pie-gpud: GPU surface bytes=%llu maximum=%llu base=%p expected nonzero and aligned=16384\n",
-            length, kPIEGfxClientMemoryLimit, pixels);
-        CFRelease(object);
+    IOSurfaceABIInfo info;
+    int lookup=surface_hold(port,&info);
+    if (lookup) return lookup;
+    uint64_t length=info.geometry.allocSize;
+    if (!length || length>kPIEGfxClientMemoryLimit || (length&16383) || info.geometry.offset) {
+        surface_drop(info.id);
         return -EINVAL;
     }
     struct memory *m = calloc(1, sizeof(*m));
-    if (!m) { CFRelease(object); return -ENOMEM; }
-    if (gpud_gpu_device_charge(length)) { CFRelease(object); free(m); return -ENOSPC; }
+    if (!m) { surface_drop(info.id); return -ENOMEM; }
+    if (gpud_gpu_device_charge(length)) { surface_drop(info.id); free(m); return -ENOSPC; }
     m->accounted=length;
     m->gpu_exposed=active_gpu_target()==kPIEGfxTargetMali;
     m->kind = 3;
-    m->surface = object;
-    m->identity = IOSurfaceGetID(object);
-    m->va = pixels;
+    m->identity=info.id;
+    m->surface_pool=!!(info.flags&kIOSurfaceABIInfoDisplayPool);
     PIEGfxImportSurfaceRequest request = { .identifier = port, .source = kPIEGfxSurfacePort, .target = active_gpu_target() };
     size_t size = sizeof(m->info);
     kern_return_t result = IOConnectCallStructMethod(connection, kPIEGfxImportSurface, &request, sizeof(request), &m->info, &size);
@@ -1849,46 +1965,56 @@ int gpud_gpu_memory_import(unsigned int port, struct gpud_gpu_memory *memory)
         gpud_gpu_memory_counts(&buffers,&imports,&bytes);
         fprintf(stderr, "pie-gpud: GPU ImportSurface result=%#x expected=0 errno=%d expected=0 requested_bytes=%llu tracked_GPU_buffers=%llu tracked_GPU_imports=%llu tracked_GPU_bytes=%llu kernel_client_object_limit=%u kernel_client_byte_limit=%llu\n",
             result,-gpu_import_error(result),length,buffers,imports,bytes,kPIEGfxMaxMemoryObjects,kPIEGfxClientMemoryLimit);
-        gpud_gpu_device_uncharge(m->accounted); CFRelease(object); free(m);
+        gpud_gpu_device_uncharge(m->accounted); surface_drop(info.id); free(m);
         return gpu_import_error(result);
     }
     m->length = m->info.length;
-    int registered = !register_memory(m);
-    if (!registered) {
-        pthread_mutex_lock(&memory_lock);
-        m->next = memories; memories = m;
-        pthread_mutex_unlock(&memory_lock);
-    }
-    if (!registered || size != sizeof(m->info) || m->info.size != size || m->info.version != device_info.version ||
+    int error=0;
+    if (size != sizeof(m->info) || m->info.size != size || m->info.version != device_info.version ||
         !m->info.handle || m->info.target != active_gpu_target() || m->length != length ||
         (m->info.flags & ~kPIEGfxMemoryContiguous)) {
         fprintf(stderr, "pie-gpud: GPU import metadata size=%zu expected=%zu version=%u expected=%u handle=%u target=%u expected=%u bytes=%llu expected=%llu flags=%#x allowed=%#x\n",
             size, sizeof(m->info), m->info.version, device_info.version, m->info.handle, m->info.target,
             kPIEGfxTargetV3D, m->length, length, m->info.flags, kPIEGfxMemoryContiguous);
-        release_memory(m);
-        return -EINVAL;
+        error=-EINVAL;
+    } else error=gpu_segments(m);
+    if (error || register_memory(m)) {
+        pthread_mutex_lock(&memory_lock);
+        memory_link(m);
+        release_memory_locked(m);
+        pthread_mutex_unlock(&memory_lock);
+        return error?error:-ENOMEM;
     }
-    int error = gpu_segments(m);
-    if (error) { release_memory(m); return error; }
-    *memory = (struct gpud_gpu_memory){ .handle = m, .pixels = pixels, .address = m->address,
-        .length = length, .count = m->info.segmentCount, .identity = IOSurfaceGetID(object), .segments = m->segments };
+    *memory = (struct gpud_gpu_memory){ .handle = m, .address = m->address,
+        .length = length, .count = m->info.segmentCount, .identity = info.id, .segments = m->segments };
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }
-unsigned int gpud_gpu_surface_identity(unsigned int port)
+int gpud_gpu_memory_import(unsigned int port,struct gpud_gpu_memory *memory)
 {
-    IOSurfaceRef surface=IOSurfaceLookupFromMachPort(port);
-    if (!surface) return 0;
-    unsigned int identity=IOSurfaceGetID(surface);
-    CFRelease(surface);
-    return identity;
+    int error=gpud_gpu_memory_import_dma(port,memory);
+    if (error) return error;
+    struct memory *m=memory->handle;
+    pthread_mutex_lock(&memory_lock);
+    error=surface_map(m);
+    if (!error) {
+        m->keep_va=1;
+        memory->pixels=m->va;
+    }
+    pthread_mutex_unlock(&memory_lock);
+    if (error) {
+        release_memory(m);
+        *memory=(struct gpud_gpu_memory){0};
+    }
+    return error;
 }
-unsigned long long gpud_gpu_surface_size(unsigned int port)
+void gpud_gpu_surface_info(struct gpud_gpu_surface_ref *surface)
 {
-    IOSurfaceRef surface=IOSurfaceLookupFromMachPort(port);
-    unsigned long long size=surface?IOSurfaceGetAllocSize(surface):0;
-    if (surface) CFRelease(surface);
-    return size;
+    IOSurfaceABIInfo info;
+    if (surface_hold(surface->port,&info)) return;
+    surface->identity=info.id;
+    surface->size=info.geometry.allocSize;
+    surface_drop(info.id);
 }
 int gpud_gpu_memory_on_retire(void *handle,void (*callback)(void *),void *context)
 {
@@ -1898,29 +2024,26 @@ int gpud_gpu_memory_on_retire(void *handle,void (*callback)(void *),void *contex
     if (!error) { m->retired=callback; m->retired_context=context; m->retired_owner=gpud_thread_owner(); m->gpu_exposed=1; }
     pthread_mutex_unlock(&memory_lock); return error;
 }
+int gpud_gpu_memory_cpu_map(void *handle,void **pixels)
+{
+    if (!pixels) return -EINVAL;
+    struct memory *m=handle;
+    pthread_mutex_lock(&memory_lock);
+    int error=surface_cpu_begin(m);
+    *pixels=error?NULL:m->va;
+    pthread_mutex_unlock(&memory_lock);
+    return error;
+}
 int gpud_gpu_memory_cpu_begin(void *handle)
 {
-    struct memory *m=handle;
-    kern_return_t error=IOSurfaceLock(m->surface,0,NULL);
-    if (error) fprintf(stderr,"pie-gpud: GPU CPU surface lock result=%#x expected=0 handle=%u\n",error,m->info.handle);
-    if (!error) {
-        PIEGfxSyncBufferRequest request={m->info.handle,kPIEGfxSyncInvalidate,0,m->length};
-        error=IOConnectCallStructMethod(connection,kPIEGfxSyncBuffer,&request,sizeof(request),NULL,NULL);
-        if (error) IOSurfaceUnlock(m->surface,0,NULL);
-    }
-    return error?-EIO:0;
+    void *pixels;
+    return gpud_gpu_memory_cpu_map(handle,&pixels);
 }
 void gpud_gpu_memory_cpu_end(void *handle)
 {
-    struct memory *m=handle;
-    PIEGfxSyncBufferRequest request={m->info.handle,kPIEGfxSyncClean,0,m->length};
-    kern_return_t error=IOConnectCallStructMethod(connection,kPIEGfxSyncBuffer,&request,sizeof(request),NULL,NULL);
-    kern_return_t unlocked=IOSurfaceUnlock(m->surface,0,NULL);
-    if (!error) error=unlocked;
-    if (error) {
-        fprintf(stderr,"pie-gpud: GPU CPU surface unlock result=%#x expected=0 handle=%u\n",error,m->info.handle);
-        if (error!=kIOReturnNotReady) __atomic_add_fetch(&memory_errors,1,__ATOMIC_RELAXED);
-    }
+    pthread_mutex_lock(&memory_lock);
+    surface_cpu_end(handle);
+    pthread_mutex_unlock(&memory_lock);
 }
 void gpud_gpu_memory_counts(unsigned long long *buffers, unsigned long long *imports, unsigned long long *bytes)
 {

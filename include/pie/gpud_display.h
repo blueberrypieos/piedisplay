@@ -6,6 +6,12 @@
 #include <stdint.h>
 #ifndef GPUD_NO_MACH_MESSAGES
 #include <mach/mach.h>
+#ifdef __MACH__
+#include <errno.h>
+#include <servers/bootstrap.h>
+#include <string.h>
+#include <sys/types.h>
+#endif
 #endif
 #define GPUD_DISPLAY_SERVICE "com.blueberrypieos.system.gpud.display"
 #define GPUD_DISPLAY_VERSION 1U
@@ -61,7 +67,7 @@ enum gpud_display_opcode {
     GPUD_DISPLAY_GET_RESOURCES, GPUD_DISPLAY_GET_OUTPUT,
     GPUD_DISPLAY_BUFFER_IMPORT, GPUD_DISPLAY_BUFFER_RELEASE, GPUD_DISPLAY_ATOMIC,
     GPUD_DISPLAY_VBLANK_ARM, GPUD_DISPLAY_GET_VBLANK, GPUD_DISPLAY_GET_STATS,
-    GPUD_DISPLAY_HUD_SET, GPUD_DISPLAY_HUD_GET
+    GPUD_DISPLAY_HUD_SET, GPUD_DISPLAY_HUD_GET, GPUD_DISPLAY_AUTHORIZE
 };
 enum gpud_display_plane_type {
     GPUD_DISPLAY_PLANE_PRIMARY=1, GPUD_DISPLAY_PLANE_OVERLAY, GPUD_DISPLAY_PLANE_HUD
@@ -159,9 +165,20 @@ struct gpud_display_stats {
  * Use COPY_SEND for transferred send rights. The server consumes its
  * received references. All unused bytes and ports must be zero.
  *
- * HELLO and discovery use the bootstrap service. ACQUIRE uses that service
- * with ports[EVENT_PORT] naming a bounded event receive queue. The caller
- * must be root or in video. ACQUIRE returns a server-allocated session send
+ * HELLO, discovery and AUTHORIZE use the bootstrap service. Only effective
+ * UID 0 may send AUTHORIZE. Set data.authorize.pid to a positive PID to
+ * select a running process by its PID. Set it to zero to clear the
+ * selection. Use zero flags, generation and port names.
+ * AUTHORIZE returns a base reply. The current owner keeps its session.
+ *
+ * ACQUIRE uses the bootstrap service with ports[EVENT_PORT] naming a
+ * bounded event receive queue. Root may acquire at any time the display
+ * is free. Other callers must belong to video and have the selected PID.
+ * The first successful ACQUIRE fixes the PID version: later ones must come
+ * from the same process image. At startup and after a clear they receive
+ * EACCES. The authorizer clears the selection before it reaps the process,
+ * so the PID can't pass to another process while it is selected.
+ * ACQUIRE returns a server-allocated session send
  * right. Send every owner operation to that port. Keep that right alive:
  * loss of its final sender revokes the session through no-senders. Audit
  * identity must match the acquisition. There is one display owner.
@@ -180,9 +197,9 @@ struct gpud_display_stats {
  * HELLO reports capabilities, recovery, limits, and monotonic nanosecond
  * clock semantics. Timestamps are Mach absolute uptime converted to
  * nanoseconds with mach_timebase_info. If recovery is NONE, ACQUIRE needs ALLOW_UNRECOVERED.
- * RELEASE synchronously restores the console and reports recovery_result.
- * An error is preserved even when recovery is unavailable. Session rights
- * are invalid after RELEASE or REVOKED. Death also cancels pending work.
+ * RELEASE ends ownership immediately. Its result and recovery_result
+ * report the console recovery attempt. Session rights are invalid after
+ * RELEASE or REVOKED. Death also cancels pending work.
  *
  * GET_RESOURCES pages planes using first and count, with count 1..8. Every
  * page repeats all output IDs, the total plane count, and a next cursor.
@@ -229,11 +246,17 @@ struct gpud_display_stats {
  * PRESENT_TARGET_MISSED. Copy rejects targets and has no vblank guarantee.
  *
  * Each accepted ATOMIC produces PRESENTED or DISCARDED with its cookie.
- * RELEASE ends the session and reports the verified native-release result.
- * The native connection is terminal. After success, ACQUIRE opens a fresh
- * connection. Failed native release retains backing and leaves display failed
- * until a fresh daemon connection succeeds. Native EBUSY is terminal too.
- * Transient Copy recovery may return EBUSY while recovery finishes.
+ * During rkvop wake, RELEASE can return EBUSY while the server restores
+ * the console and defers native release. Copy can also defer recovery.
+ * REVOKED reports the same result. For submitted buffers, use their
+ * release timeline points to confirm retirement.
+ * Discovery and ACQUIRE return EBUSY during recovery. Retry HELLO on
+ * the bootstrap service while it returns EBUSY with
+ * GPUD_DISPLAY_CAP_AVAILABLE set. A successful HELLO confirms recovery.
+ * ACQUIRE starts a new session.
+ * Failure of the native release itself, including EBUSY, clears
+ * GPUD_DISPLAY_CAP_AVAILABLE and retains backing until a fresh daemon
+ * connection succeeds.
  * Successful release discards waiting commits before REVOKED. Queue
  * overflow revokes the owner on the first failed send, including VBLANK
  * and HOTPLUG. REVOKED or session-port death gives final cancellation.
@@ -277,6 +300,7 @@ struct gpud_display_request {
         struct gpud_display_atomic atomic;
         struct { uint32_t output_id, reserved; uint64_t sequence; } vblank;
         struct { uint32_t enabled; } hud;
+        struct { int32_t pid; } authorize;
     } data;
 };
 /* All replies are complex with one descriptor, null except on successful
@@ -314,5 +338,62 @@ struct gpud_display_event {
     uint64_t session_id, cookie, timestamp_ns, sequence, generation, refresh_ns;
     uint32_t output_id, reason, result, flags, buffer, reserved;
 };
+#ifdef __MACH__
+static inline void gpud_display_request_init(struct gpud_display_request *r,uint32_t opcode)
+{
+    memset(r,0,sizeof(*r));
+    r->version=GPUD_DISPLAY_VERSION;
+    r->opcode=opcode;
+    r->body.msgh_descriptor_count=GPUD_DISPLAY_PORTS;
+    for (unsigned int i=0;i<GPUD_DISPLAY_PORTS;i++) {
+        r->ports[i].type=MACH_MSG_PORT_DESCRIPTOR;
+        r->ports[i].disposition=MACH_MSG_TYPE_COPY_SEND;
+    }
+}
+static inline int gpud_display_exchange(mach_port_t port,struct gpud_display_request *r,
+    struct gpud_display_reply *b,mach_msg_size_t capacity)
+{
+    mach_port_t response=MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&response)) return -EIO;
+    r->header.msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,MACH_MSG_TYPE_MAKE_SEND_ONCE)|MACH_MSGH_BITS_COMPLEX;
+    r->header.msgh_size=sizeof(*r);
+    r->header.msgh_remote_port=port;
+    r->header.msgh_local_port=response;
+    r->header.msgh_id=GPUD_DISPLAY_REQUEST_ID;
+    kern_return_t error=mach_msg(&r->header,MACH_SEND_MSG|MACH_SEND_TIMEOUT,sizeof(*r),0,MACH_PORT_NULL,5000,MACH_PORT_NULL);
+    if (!error) error=mach_msg(&b->header,MACH_RCV_MSG|MACH_RCV_TIMEOUT,0,capacity,response,5000,MACH_PORT_NULL);
+    mach_port_mod_refs(mach_task_self(),response,MACH_PORT_RIGHT_RECEIVE,-1);
+    if (error) return -EIO;
+    if (b->header.msgh_id!=GPUD_DISPLAY_REPLY_ID || b->header.msgh_size<sizeof(*b) ||
+        !(b->header.msgh_bits&MACH_MSGH_BITS_COMPLEX) || b->body.msgh_descriptor_count!=1 ||
+        b->session.type!=MACH_MSG_PORT_DESCRIPTOR || b->version!=GPUD_DISPLAY_VERSION ||
+        b->opcode!=r->opcode || b->request_id!=r->request_id) {
+        mach_msg_destroy(&b->header);
+        return -EIO;
+    }
+    return 0;
+}
+/* gpud_display_authorize returns zero on success, a display result on
+ * refusal or a negative errno for a local error. Pass zero to clear.
+ */
+static inline int gpud_display_authorize(pid_t pid)
+{
+    if (pid<0) return -EINVAL;
+    mach_port_t service=MACH_PORT_NULL;
+    if (bootstrap_look_up(bootstrap_port,GPUD_DISPLAY_SERVICE,&service)) return -EIO;
+    struct gpud_display_request r;
+    gpud_display_request_init(&r,GPUD_DISPLAY_AUTHORIZE);
+    r.request_id=1;
+    r.data.authorize.pid=pid;
+    struct { struct gpud_display_reply reply; mach_msg_max_trailer_t trailer; } message;
+    int error=gpud_display_exchange(service,&r,&message.reply,sizeof(message));
+    mach_port_deallocate(mach_task_self(),service);
+    if (error) return error;
+    int result=message.reply.header.msgh_size==sizeof(message.reply) && !message.reply.session.name ?
+        (int)message.reply.result : -EIO;
+    mach_msg_destroy(&message.reply.header);
+    return result;
+}
+#endif
 #endif
 #endif

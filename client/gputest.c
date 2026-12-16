@@ -75,7 +75,7 @@ static bool connect_service(void)
     if (!error) error=client_watch_dead(server_port,event_port);
     return check("connect",!error,"name=%s result=%#x expected=0 server=%u reply=%u event=%u expected valid",GPUD_GPU_SERVICE,error,server_port,reply_port,event_port);
 }
-static bool rpc_fenced(struct gpud_gpu_call *call,mach_port_t surface,const mach_port_t *inputs,const mach_port_t *outputs,struct gpud_gpu_result_data *out,unsigned int expected)
+static bool rpc_exchange(struct gpud_gpu_call *call,mach_port_t surface,const mach_port_t *inputs,const mach_port_t *outputs,struct gpud_gpu_result_data *out)
 {
     if (!transport_ok) return false;
     struct gpud_gpu_request request={.header={.msgh_bits=MACH_MSGH_BITS_COMPLEX|MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,MACH_MSG_TYPE_MAKE_SEND_ONCE),
@@ -108,11 +108,16 @@ static bool rpc_fenced(struct gpud_gpu_call *call,mach_port_t surface,const mach
         (unsigned long long)r->data.request_id,(unsigned long long)request_id)) {
         mach_msg_destroy(&r->header); transport_ok=false; return false;
     }
-    bool success=check("operation",r->data.result==expected,"opcode=%u result=%u expected=%u",call->opcode,r->data.result,expected);
-    success=check("server version",r->data.server_version==GPUD_GPU_VERSION && !r->data.reserved,
-        "server_version=%#x expected=%#x reserved=%u expected=0",r->data.server_version,GPUD_GPU_VERSION,r->data.reserved) && success;
-    if (out) *out=r->data;
-    return success;
+    *out=r->data;
+    return check("server version",r->data.server_version==GPUD_GPU_VERSION && !r->data.reserved,
+        "server_version=%#x expected=%#x reserved=%u expected=0",r->data.server_version,GPUD_GPU_VERSION,r->data.reserved);
+}
+static bool rpc_fenced(struct gpud_gpu_call *call,mach_port_t surface,const mach_port_t *inputs,const mach_port_t *outputs,struct gpud_gpu_result_data *out,unsigned int expected)
+{
+    struct gpud_gpu_result_data reply;
+    if (!out) out=&reply;
+    if (!rpc_exchange(call,surface,inputs,outputs,out)) return false;
+    return check("operation",out->result==expected,"opcode=%u result=%u expected=%u",call->opcode,out->result,expected);
 }
 static bool rpc(struct gpud_gpu_call *call,mach_port_t surface,struct gpud_gpu_result_data *out,unsigned int expected)
 {
@@ -154,6 +159,15 @@ static bool get_stats(struct gpud_gpu_stats *s)
     struct gpud_gpu_result_data r;
     if (!rpc(&c,0,&r,0)) return false;
     *s=r.stats; return true;
+}
+static bool get_limits(struct gpud_gpu_memory_limits *limits)
+{
+    struct gpud_gpu_call c={.opcode=GPUD_GPU_GET_MEMORY_LIMITS};
+    struct gpud_gpu_result_data r;
+    if (!rpc(&c,0,&r,0)) return false;
+    *limits=r.args.memory_limits;
+    return check("session buffer limit",limits->max_bos==GPUD_GPU_MAX_SESSION_BOS,
+        "max_bos=%u expected=%u",limits->max_bos,GPUD_GPU_MAX_SESSION_BOS);
 }
 static bool unavailable_backend(void)
 {
@@ -260,7 +274,7 @@ static bool bo_unlock(struct bo *b)
     if (!error) b->locked=false;
     return check("surface unlock",!error,"handle=%u result=%#x expected=0",b->handle,error);
 }
-static bool bo_new(uint32_t size,struct bo *b)
+static bool bo_surface(uint32_t size,struct bo *b)
 {
     memset(b,0,sizeof(*b)); size=(size+16383)&~16383U;
     CFMutableDictionaryRef props=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
@@ -280,7 +294,12 @@ static bool bo_new(uint32_t size,struct bo *b)
     b->map=IOSurfaceGetBaseAddress(b->surface);
     if (!check("surface mapping",actual==size && b->map,"bytes=%zu expected=%u address=%p expected non-NULL",actual,size,b->map)) return false;
     b->size=size; b->port=IOSurfaceCreateMachPort(b->surface);
-    if (!check("surface port",MACH_PORT_VALID(b->port),"port=%u expected valid",b->port)) return false;
+    return check("surface port",MACH_PORT_VALID(b->port),"port=%u expected valid",b->port);
+}
+static bool bo_new(uint32_t size,struct bo *b)
+{
+    if (!bo_surface(size,b)) return false;
+    size=b->size;
     struct gpud_gpu_call c={.opcode=GPUD_GPU_IMPORT_SURFACE}; struct gpud_gpu_result_data r;
     if (!rpc(&c,b->port,&r,0)) return false;
     b->handle=r.handle; b->offset=(uint32_t)r.address;
@@ -670,13 +689,18 @@ out:
     bo_free(&q); bo_free(&d); bo_free(&code); bo_free(&uniforms); bo_free(&wg);
     return valid;
 }
+static bool request_limit(void)
+{
+    struct gpud_gpu_call c={.opcode=GPUD_GPU_GET_PARAM,.bo_count=GPUD_GPU_MAX_BOS};
+    if (!rpc(&c,0,NULL,GPUD_GPU_INVALID)) return false;
+    c.bo_count++;
+    return rpc(&c,0,NULL,GPUD_GPU_BIG);
+}
 static bool protocol_checks(void)
 {
     struct gpud_gpu_call c={.opcode=GPUD_GPU_OPEN};
-    if (!rpc(&c,0,NULL,GPUD_GPU_BUSY)) return false;
+    if (!rpc(&c,0,NULL,GPUD_GPU_BUSY) || !request_limit()) return false;
     unsigned int param_opcode=backend_driver==GPUD_GPU_DRIVER_PANFROST?GPUD_GPU_PANFROST_GET_PARAM:GPUD_GPU_GET_PARAM;
-    c=(struct gpud_gpu_call){.opcode=param_opcode,.bo_count=GPUD_GPU_MAX_BOS+1};
-    if (!rpc(&c,0,NULL,GPUD_GPU_BIG)) return false;
     c=(struct gpud_gpu_call){.opcode=param_opcode,.blob_size=GPUD_GPU_MAX_BLOB+1};
     if (!rpc(&c,0,NULL,GPUD_GPU_BIG)) return false;
     c=(struct gpud_gpu_call){.opcode=param_opcode,.flags=1};
@@ -929,6 +953,75 @@ static bool worker_gate(bool send_ready)
     char value=0; ssize_t n=read(4,&value,1); close(4);
     return check("worker start",n==1 && value=='G',"bytes=%ld expected=1 value=%u expected=%u",(long)n,(unsigned char)value,'G');
 }
+static bool probe_session(void)
+{
+    struct bo b={0},extra={0};
+    struct gpud_gpu_memory_limits limits;
+    bool valid=bo_new(16384,&b) && bo_unlock(&b) && worker_gate(true) &&
+        wait_bo(b.handle,1000000000,0) && get_limits(&limits);
+    if (valid && limits.live_objects<limits.max_shared_objects && limits.available_bytes>=16384)
+        valid=bo_new(16384,&extra);
+    bo_free(&extra); bo_free(&b);
+    return valid;
+}
+static bool fill_session(unsigned int *held,bool alone)
+{
+    struct gpud_gpu_memory_limits before,after;
+    if (!get_limits(&before)) return false;
+    struct gpud_gpu_call call={.opcode=GPUD_GPU_IMPORT_SURFACE};
+    struct gpud_gpu_result_data reply;
+    if (alone && backend_driver==GPUD_GPU_DRIVER_PANFROST) {
+        struct gpud_gpu_call hello={.opcode=GPUD_GPU_HELLO};
+        if (!rpc(&hello,0,&reply,0)) return false;
+        if (reply.capabilities&GPUD_GPU_CAP_PRIVATE_HEAPS) {
+            call.opcode=GPUD_GPU_PANFROST_CREATE_HEAP;
+            call.args.heap.virtual_size=2ULL<<20;
+            call.args.heap.flags=GPUD_GPU_HEAP_NOEXEC|GPUD_GPU_HEAP_ALLOC_ON_FAULT;
+        }
+    }
+    bool heap=call.opcode==GPUD_GPU_PANFROST_CREATE_HEAP;
+    unsigned int count=*held;
+    for (;count<=before.max_bos;count++) {
+        struct bo b={0};
+        bool valid=(heap || bo_surface(16384,&b)) && rpc_exchange(&call,b.port,NULL,NULL,&reply);
+        bo_free(&b);
+        if (!valid) return false;
+        if (reply.result || count==before.max_bos) break;
+        if (!check("buffer allocation",reply.handle && (heap || reply.length==16384),
+            "index=%u opcode=%u handle=%u bytes=%llu",count,call.opcode,reply.handle,(unsigned long long)reply.length)) return false;
+    }
+    if (!check("buffer refusal",count && reply.result==GPUD_GPU_NOSPC && !reply.handle,
+        "buffers=%u maximum=%u result=%u expected=%u handle=%u expected=0",count,before.max_bos,reply.result,GPUD_GPU_NOSPC,reply.handle) ||
+        !get_limits(&after)) return false;
+    printf("gputest: %s %s buffers=%u maximum=%u result=%u session_bytes=%llu/%llu shared_available=%llu objects=%u/%u\n",
+        alone?"solo":"peer",heap?"heap":"import",count,before.max_bos,reply.result,
+        (unsigned long long)after.session_used_bytes,(unsigned long long)after.session_bytes,
+        (unsigned long long)after.available_bytes,after.live_objects,after.max_shared_objects);
+    if (!check("buffer charges",after.session_used_bytes>=before.session_used_bytes+(count-*held)*16384ULL &&
+        after.session_used_bytes<=after.session_bytes,"buffers=%u before=%llu after=%llu",count,
+        (unsigned long long)before.session_used_bytes,(unsigned long long)after.session_used_bytes)) return false;
+    bool exhausted=after.session_bytes-after.session_used_bytes<16384 ||
+        (heap ? after.session_reserved_bytes+call.args.heap.virtual_size>after.session_virtual_bytes :
+            after.available_bytes<16384 || after.live_objects==after.max_shared_objects);
+    if (!check("session buffer count",count==before.max_bos || exhausted,
+        "buffers=%u expected=%u or exhausted budget",count,before.max_bos)) return false;
+    if (alone && count<before.max_bos)
+        printf("gputest: SKIP session count boundary at %u buffers, memory budget reached first\n",before.max_bos);
+    else if (alone)
+        printf("gputest: session accepted %u buffers and refused %u, memory budget %s\n",
+            count,count+1,exhausted?"also exhausted":"available");
+    *held=count;
+    return true;
+}
+static bool buffer_limit(const char *self)
+{
+    struct child child;
+    if (!request_limit() || !spawn(self,"_bo_probe",1,&child)) return false;
+    unsigned int held=0;
+    bool valid=ready(&child) && fill_session(&held,false);
+    valid=start(&child) && valid;
+    return join(&child,false) && valid && fill_session(&held,true);
+}
 static bool rounds(unsigned int count)
 {
     if (backend_driver==GPUD_GPU_DRIVER_PANFROST) {
@@ -1059,9 +1152,8 @@ static bool backend_info(void)
         !!(hello.capabilities&GPUD_GPU_CAP_AVAILABLE));
     if (!check("memory limits capability",hello.capabilities&GPUD_GPU_CAP_MEMORY_LIMITS,
         "capabilities=%#llx required=%#llx",(unsigned long long)hello.capabilities,(unsigned long long)GPUD_GPU_CAP_MEMORY_LIMITS)) return false;
-    call.opcode=GPUD_GPU_GET_MEMORY_LIMITS;
-    if (!rpc(&call,0,&reply,0)) return false;
-    const struct gpud_gpu_memory_limits *limits=&reply.args.memory_limits;
+    struct gpud_gpu_memory_limits *limits=&reply.args.memory_limits;
+    if (!get_limits(limits)) return false;
     if (!check("memory limits policy",limits->version==GPUD_GPU_MEMORY_LIMITS_VERSION && limits->size==sizeof(*limits) &&
         !limits->reserved && limits->client_class<=GPUD_GPU_CLASS_BACKGROUND &&
         limits->allocation_bytes<=limits->session_bytes && limits->session_bytes<=limits->shared_connection_bytes &&
@@ -1070,10 +1162,10 @@ static bool backend_info(void)
         (unsigned long long)limits->allocation_bytes,(unsigned long long)limits->session_bytes,
         (unsigned long long)limits->available_bytes,(unsigned long long)limits->device_used_bytes)) return false;
     allocation_limit=limits->allocation_bytes;
-    printf("GPU memory limits version=%u size=%u session=%llu allocation=%llu shared=%llu virtual=%llu bos=%u jobs=%u sessions=%u shared_objects=%u\n",
+    printf("GPU memory limits version=%u size=%u session=%llu allocation=%llu shared=%llu virtual=%llu bos=%u jobs=%u sessions=%u shared_objects=%u request_bos=%u\n",
         limits->version,limits->size,(unsigned long long)limits->session_bytes,(unsigned long long)limits->allocation_bytes,
         (unsigned long long)limits->shared_connection_bytes,(unsigned long long)limits->session_virtual_bytes,
-        limits->max_bos,limits->max_jobs,limits->max_sessions,limits->max_shared_objects);
+        limits->max_bos,limits->max_jobs,limits->max_sessions,limits->max_shared_objects,GPUD_GPU_MAX_BOS);
     return true;
 }
 int main(int argc,char **argv)
@@ -1092,11 +1184,11 @@ int main(int argc,char **argv)
     bool fence_stress=!strcmp(argv[1],"fencestress"),fenced_worker=!strcmp(argv[1],"_fence_worker");
     bool fences=!strcmp(argv[1],"fences"),fence_killed=!strcmp(argv[1],"fencekill"),timeline_worker=!strcmp(argv[1],"_fence");
     bool jobs=!strcmp(argv[1],"jobs") || fence_stress,stress=!strcmp(argv[1],"bostress"),killed=!strcmp(argv[1],"killmid"),reset=!strcmp(argv[1],"reset");
-    bool buffer_worker=!strcmp(argv[1],"_bo_worker");
-    bool worker=!strcmp(argv[1],"_worker") || fenced_worker || buffer_worker,kill_worker=!strcmp(argv[1],"_kill"),protocol=!strcmp(argv[1],"protocol"),status=!strcmp(argv[1],"stats");
+    bool buffer_worker=!strcmp(argv[1],"_bo_worker"),probe=!strcmp(argv[1],"_bo_probe"),limit=!strcmp(argv[1],"bolimit");
+    bool worker=!strcmp(argv[1],"_worker") || fenced_worker || buffer_worker || probe,kill_worker=!strcmp(argv[1],"_kill"),protocol=!strcmp(argv[1],"protocol"),status=!strcmp(argv[1],"stats");
     bool unavailable=!strcmp(argv[1],"unavailable"),denied=!strcmp(argv[1],"denied"),internal=worker || kill_worker || timeline_worker;
     bool info=!strcmp(argv[1],"info");
-    if ((!jobs && !stress && !killed && !reset && !internal && !protocol && !status && !unavailable && !denied && !fences && !fence_killed && !info) ||
+    if ((!jobs && !stress && !limit && !killed && !reset && !internal && !protocol && !status && !unavailable && !denied && !fences && !fence_killed && !info) ||
         (jobs?argc!=4:stress||internal?argc!=3:argc!=2) || (timeline_worker && count>3)) goto usage;
     bool valid=connect_service();
     if (valid && !info && !status && !unavailable && !denied) valid=backend_info();
@@ -1121,11 +1213,13 @@ int main(int argc,char **argv)
             valid=open_session();
             if (valid && fenced_worker) valid=fence_stress_prepare() && worker_gate(true) && rounds((unsigned int)count);
             else if (valid && buffer_worker) valid=worker_gate(true) && churn((unsigned int)count);
+            else if (valid && probe) valid=probe_session();
             else if (valid && worker) valid=worker_gate(true) && rounds((unsigned int)count);
             else if (valid && timeline_worker) valid=fence_worker_prepare((unsigned int)count) && tfu_job((unsigned int)count);
             else if (valid && (fences || fence_killed)) valid=fence_chain(argv[0],fence_killed);
             else if (valid && kill_worker) valid=worker_gate(false) && (backend_driver==GPUD_GPU_DRIVER_PANFROST?panfrost_queued(2):cl_job(0xff556677U,true,3,0));
             else if (valid && stress) valid=churn((unsigned int)count);
+            else if (valid && limit) valid=buffer_limit(argv[0]);
             else if (valid && reset) valid=reset_test();
             else if (valid && protocol) valid=protocol_checks();
             if (session && transport_ok) { valid=simple(GPUD_GPU_CLOSE,0) && valid; session=0; }
@@ -1135,7 +1229,7 @@ int main(int argc,char **argv)
     }
     if (!internal && !status && !unavailable && !denied && !info && transport_ok) {
         bool measured=get_stats(&after);
-        bool checked=measured && (jobs || stress || protocol || fences || fence_killed);
+        bool checked=measured && (jobs || stress || limit || protocol || fences || fence_killed);
         if (checked && baseline.sessions && after.resets!=before.resets)
             printf("gputest: resets before=%llu after=%llu with other clients; this test's jobs checked their own results\n",
                 (unsigned long long)before.resets,(unsigned long long)after.resets);
@@ -1146,6 +1240,6 @@ int main(int argc,char **argv)
     printf("gputest: %s mode=%s pid=%d checks=%u failures=%u\n",valid && !failures?"PASS":"FAIL",argv[1],getpid(),checks,failures);
     return valid && !failures?0:1;
 usage:
-    fprintf(stderr,"usage: pie-gpud-gputest jobs N PARALLEL | fencestress N PARALLEL | fences | fencekill | bostress N | killmid | reset | protocol | stats | info | unavailable | denied\n");
+    fprintf(stderr,"usage: pie-gpud-gputest jobs N PARALLEL | fencestress N PARALLEL | fences | fencekill | bostress N | bolimit | killmid | reset | protocol | stats | info | unavailable | denied\n");
     return 2;
 }

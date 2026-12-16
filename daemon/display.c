@@ -108,7 +108,11 @@ static int close_display(int terminal)
     if (!native_error && backend==&gpud_sunxide_display_ops) gpud_sunxide_retired();
     return native_error;
 }
-int gpud_display_close(void) { return close_display(0); }
+int gpud_display_close(void)
+{
+    if (native_active && backend==&gpud_rkvop_display_ops && gpud_rkvop_defer_close()) return -EINPROGRESS;
+    return close_display(0);
+}
 int gpud_display_release_terminal(void) { return backend!=&gpud_copy_display_ops; }
 int gpud_display_stop(void)
 {
@@ -120,6 +124,7 @@ unsigned long long gpud_display_capabilities(void)
 {
     if (!backend || native_error || gpud_device_error(GPUD_DEVICE_DISPLAY)) return 0;
     if (backend == &gpud_copy_display_ops) return gpud_bootfb_capabilities();
+    if (backend == &gpud_rkvop_display_ops) return gpud_rkvop_capabilities();
     return GPUD_DISPLAY_CAP_AVAILABLE | GPUD_DISPLAY_CAP_SURFACES | GPUD_DISPLAY_CAP_ATOMIC |
         (backend->vblank && backend->vblank_arm ? GPUD_DISPLAY_CAP_VBLANK : 0) | GPUD_DISPLAY_CAP_TIMELINES |
         GPUD_DISPLAY_CAP_PLANES | GPUD_DISPLAY_CAP_HUD | (driven ? driven->capabilities : 0);

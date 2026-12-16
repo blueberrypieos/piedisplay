@@ -12,7 +12,9 @@ _gpud_gpu_account_unreserve
 _gpud_gpu_alloc
 _gpud_gpu_memory_cpu_begin
 _gpud_gpu_memory_cpu_end
+_gpud_gpu_memory_cpu_map
 _gpud_gpu_memory_import
+_gpud_gpu_memory_import_dma
 _gpud_gpu_memory_on_retire
 _gpud_gpu_memory_status
 _gpud_gpu_mmu

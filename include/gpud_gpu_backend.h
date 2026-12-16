@@ -31,6 +31,7 @@ int gpud_gpu_state_set(unsigned int state, int error);
 int gpud_gpu_device_error(void);
 int gpud_gpu_service_start(int enabled);
 int gpud_gpu_service_stop(void);
+int gpud_gpu_service_stopping(void);
 int gpud_gpu_service_status(void);
 int gpud_gpu_service_initialized(void);
 #endif

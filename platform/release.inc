@@ -56,8 +56,7 @@ void gpud_gpu_reach_register(const struct gpud_gpu_reach_ops *ops)
 void gpud_gpu_reach_map(void *memory,unsigned long long session,int delta)
 {
     pthread_mutex_lock(&memory_lock);
-    struct memory *m=memories;
-    while (m && m!=memory) m=m->next;
+    struct memory *m=memory_handle(memory);
     if (!m || !m->info.handle) {
         if (!reach_untracked) fprintf(stderr,"pie-gpud: GPU mapping of untracked memory; Mali releases name every live address space\n");
         reach_untracked=1;
@@ -161,21 +160,16 @@ int gpud_gpu_retirement_pending(void)
     int pending=0;
     uint64_t now=gpud_platform_uptime_ns();
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m=memories;m;m=m->next)
+    for (struct memory *m=deferred_memories;held_objects && m;m=m->pending_next)
         if (m->gpu_held && !m->releasing && m->retry_at<=now) { pending=1; break; }
     pthread_mutex_unlock(&memory_lock);
     return pending;
 }
 void gpud_gpu_retirement_held(unsigned int *objects,unsigned long long *bytes)
 {
-    *objects=0;
-    *bytes=0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m=memories;m;m=m->next) {
-        if (!gpu_target(m->info.target) || !m->gpu_held) continue;
-        (*objects)++;
-        *bytes+=m->info.length;
-    }
+    *objects=held_objects;
+    *bytes=held_bytes;
     pthread_mutex_unlock(&memory_lock);
 }
 void gpud_memory_budget(struct gpud_memory_budget *budget)
@@ -184,12 +178,16 @@ void gpud_memory_budget(struct gpud_memory_budget *budget)
 }
 static void forget_memory(struct memory *m)
 {
-    struct memory **p = &memories;
-    while (*p && *p != m) p = &(*p)->next;
-    if (!*p) gpud_platform_panic("pie-gpud: unregistered memory descriptor");
-    *p = m->next;
+    if (m->identity && m->mapping_live && surface_unmap(m)) {
+        m->info.handle=0;
+        m->display_busy=m->as_release=0;
+        defer_memory(m);
+        m->retry_at=gpud_platform_uptime_ns()+RELEASE_RETRY_NS;
+        return;
+    }
+    memory_unlink(m);
     free(m->segments);
-    IOSurfaceRef surface = m->surface;
+    unsigned int surface=m->identity;
     uint32_t handle=m->info.handle;
     void (*retired)(void *)=m->retired;
     void *retired_context=m->retired_context;
@@ -212,7 +210,7 @@ static void forget_memory(struct memory *m)
     if (surface) {
         pthread_mutex_unlock(&memory_lock);
         gpud_phase("memory.surface.drop.begin",handle,0);
-        CFRelease(surface);
+        surface_drop(surface);
         gpud_phase("memory.surface.drop.end",handle,0);
         pthread_mutex_lock(&memory_lock);
     }
@@ -220,9 +218,9 @@ static void forget_memory(struct memory *m)
 static int release_memory_ready_locked(struct memory *m,int batch)
 {
     if (!m) return 0;
-    if (m->native_retired<0) { m->deferred=1; m->retry_at=UINT64_MAX; return 0; }
+    if (m->native_retired<0) { defer_memory(m); m->retry_at=UINT64_MAX; return 0; }
     if (gpud_device_error(gpu_target(m->info.target)?GPUD_DEVICE_GPU:GPUD_DEVICE_DISPLAY)) {
-        m->deferred=1; m->retry_at=UINT64_MAX; return 0;
+        defer_memory(m); m->retry_at=UINT64_MAX; return 0;
     }
     if (m->maps) {
         fprintf(stderr,"pie-gpud: release maps=%u expected=0 handle=%u\n",m->maps,m->info.handle);
@@ -239,9 +237,9 @@ static int release_memory_ready_locked(struct memory *m,int batch)
         }
         m->as_release=mali_named_locked(m);
         if (m->as_release) {
-            m->gpu_held=0;
+            memory_held(m,0);
             if (batch) return 1;
-            if (!m->deferred) { m->deferred=1; m->retry_at=0; m->busy_tries=0; }
+            if (!m->deferred) { defer_memory(m); m->retry_at=0; m->busy_tries=0; }
             return 0;
         }
         if (m->gpu_maps && m->gpu_exposed && !m->gpu_held)
@@ -253,7 +251,7 @@ static int release_memory_ready_locked(struct memory *m,int batch)
                 gpud_phase("memory.release.held",m->info.handle,(gpu_power_off<<1)|gpu_mmu_disabled);
                 m->retry_at=0;
             }
-            m->deferred=m->gpu_held=1;
+            defer_memory(m); memory_held(m,1);
             return 0;
         }
     }
@@ -296,19 +294,19 @@ static int finish_memory_release_locked(struct memory *m,kern_return_t error,con
 {
     int gpu_release=gpu_target(m->info.target);
     m->releasing=0;
-    m->gpu_held=0;
+    memory_held(m,0);
     if (error) {
         if (gpu_release) { gpu_release_calls--; pthread_cond_broadcast(&gpu_release_changed); }
-        m->deferred=1;
+        defer_memory(m);
         if (error!=kIOReturnBusy) {
-            m->gpu_held=m->gpu_exposed;
+            memory_held(m,m->gpu_exposed);
             m->retry_at=UINT64_MAX;
             return error;
         }
         int display=m->identity && gpud_display_holds_surface(m->identity);
         m->display_busy=display;
         m->gpu_proved=m->gpu_exposed && display && !m->as_release;
-        m->gpu_held=m->gpu_exposed && !m->gpu_proved && !m->as_release;
+        memory_held(m,m->gpu_exposed && !m->gpu_proved && !m->as_release);
         uint64_t delay=display || m->as_release?display_retry_delay(m->busy_tries++):RELEASE_RETRY_NS;
         m->retry_at=gpud_platform_uptime_ns()+delay;
         fprintf(stderr,"pie-gpud: %s busy handle=%u result=%#x cause=%s display_held=%d address_space=%d gpu_proof=%d retry_ms=%llu; retained for a later release attempt\n",
@@ -349,8 +347,8 @@ static void release_memory_locked(struct memory *m)
                     (unsigned long long)handle,locked,EBUSY);
                 gpud_platform_panic("pie-gpud: GPU release barrier failed");
             }
-            m->deferred=1;
-            m->gpu_held=m->gpu_exposed && !m->gpu_proved;
+            defer_memory(m);
+            memory_held(m,m->gpu_exposed && !m->gpu_proved);
             m->retry_at=gpud_platform_uptime_ns()+RELEASE_RETRY_NS;
             fprintf(stderr,"pie-gpud: GPU release handle=%llu deferred by active display transaction; RPC not made, backing retained\n",
                 (unsigned long long)handle);
@@ -381,7 +379,7 @@ static void release_memory_locked(struct memory *m)
         }
         return;
     }
-    if (!m->surface) free(m->va);
+    if (!m->identity) free(m->va);
     forget_memory(m);
 }
 unsigned int gpud_gpu_release_chunk(void)
@@ -435,8 +433,8 @@ static unsigned int release_memory_batch_locked(struct memory *const *candidates
         for (unsigned int i=0;i<request.count;i++) {
             struct memory *m=objects[i];
             m->releasing=0;
-            m->deferred=1;
-            m->gpu_held=m->gpu_exposed && !m->gpu_proved && !m->as_release;
+            defer_memory(m);
+            memory_held(m,m->gpu_exposed && !m->gpu_proved && !m->as_release);
             m->retry_at=gpud_platform_uptime_ns()+(m->as_release?DISPLAY_RETRY_NS:RELEASE_RETRY_NS);
         }
         gpu_release_calls-=gpu_calls;
@@ -490,8 +488,8 @@ static unsigned int release_memory_batch_locked(struct memory *const *candidates
         mali_spaces_set(0);
         for (unsigned int i=0;i<request.count;i++) {
             struct memory *m=objects[i];
-            m->releasing=0; m->as_release=0; m->deferred=1;
-            m->gpu_held=m->gpu_exposed && !m->gpu_proved;
+            m->releasing=0; m->as_release=0; defer_memory(m);
+            memory_held(m,m->gpu_exposed && !m->gpu_proved);
             m->retry_at=gpud_platform_uptime_ns()+RELEASE_RETRY_NS;
         }
         gpu_release_calls-=gpu_calls;
@@ -524,12 +522,26 @@ static void release_memory(struct memory *m)
     pthread_mutex_unlock(&memory_lock);
 }
 static unsigned long long retire_round;
-static unsigned int marked_batch_locked(unsigned long long round,int role,struct memory **batch,unsigned int limit)
+static unsigned int drain_marked_locked(unsigned long long round,int role,unsigned int limit,int yield_requests)
 {
-    unsigned int used=0;
-    for (struct memory *m=memories;m && used<limit;m=m->next)
-        if (m->retire_mark==round && gpu_target(m->info.target)==role) batch[used++]=m;
-    return used;
+    struct memory_walk walk;
+    walk_begin(&walk,1);
+    unsigned int attempts=0;
+    while (walk.current) {
+        struct memory *batch[kPIEGfxMaxReleaseMemoryBatch];
+        unsigned int used=0;
+        while (walk.current && used<limit) {
+            struct memory *m=walk.current;
+            walk.current=m->pending_next;
+            if (m->retire_mark!=round || gpu_target(m->info.target)!=role) continue;
+            batch[used++]=m;
+            if (!m->info.handle || m->native_retired>0) break;
+        }
+        if (used) attempts+=release_memory_batch_locked(batch,used);
+        if (yield_requests) break;
+    }
+    walk_end(&walk);
+    return attempts;
 }
 void gpud_retire_buffers(void)
 {
@@ -537,14 +549,10 @@ void gpud_retire_buffers(void)
     if (memory_release_batches) { pthread_mutex_unlock(&memory_lock); return; }
     unsigned long long round=++retire_round;
     unsigned int count=0;
-    for (struct memory *m=memories;m;m=m->next)
+    for (struct memory *m=deferred_memories;m;m=m->pending_next)
         if (m->deferred && !m->releasing && count<kPIEGfxMaxMemoryObjects) { m->retire_mark=round; count++; }
-    for (int role=0;role<2;role++) {
-        struct memory *batch[kPIEGfxMaxReleaseMemoryBatch];
-        unsigned int used;
-        while ((used=marked_batch_locked(round,role,batch,kPIEGfxMaxReleaseMemoryBatch)))
-            release_memory_batch_locked(batch,used);
-    }
+    for (int role=0;role<2;role++)
+        drain_marked_locked(round,role,kPIEGfxMaxReleaseMemoryBatch,0);
     pthread_mutex_unlock(&memory_lock);
 }
 static void gpu_retire_buffers(int due_only,unsigned int limit,int yield_requests)
@@ -559,20 +567,16 @@ static void gpu_retire_buffers(int due_only,unsigned int limit,int yield_request
     uint64_t now=gpud_platform_uptime_ns();
     unsigned long long round=++retire_round;
     unsigned int count=0;
-    for (struct memory *m=memories;m;m=m->next)
-        if (gpu_target(m->info.target) && m->deferred && !m->releasing &&
-            (!due_only || m->retry_at<=now) && count<kPIEGfxMaxMemoryObjects) { m->retire_mark=round; count++; }
+    unsigned int cap=yield_requests?limit:kPIEGfxMaxMemoryObjects;
+    for (struct memory *m=deferred_memories;m && count<cap;m=m->pending_next)
+        if (gpu_target(m->info.target) && !m->releasing && (!due_only || m->retry_at<=now)) {
+            m->retire_mark=round;
+            count++;
+        }
     int prior=gpu_retire_wait;
     gpu_retire_wait=1;
-    unsigned int attempts=0;
-    unsigned int chunk=kPIEGfxMaxReleaseMemoryBatch;
-    if (yield_requests && chunk>limit) chunk=limit;
-    struct memory *batch[kPIEGfxMaxReleaseMemoryBatch];
-    unsigned int used;
-    while (chunk && (used=marked_batch_locked(round,1,batch,chunk))) {
-        attempts+=release_memory_batch_locked(batch,used);
-        if (yield_requests) break;
-    }
+    unsigned int chunk=yield_requests?limit:kPIEGfxMaxReleaseMemoryBatch;
+    unsigned int attempts=count?drain_marked_locked(round,1,chunk,yield_requests):0;
     gpu_retire_wait=prior;
     pthread_mutex_unlock(&memory_lock);
     if (yield_requests) gpud_phase("gpu.collect.release.batch",attempts,limit);
@@ -617,14 +621,17 @@ void gpud_retry_buffers(void)
     if (memory_release_batches) { pthread_mutex_unlock(&memory_lock); return; }
     struct memory *oldest=NULL;
     int paced=now>=next_release_retry;
-    for (struct memory *m=memories;m;m=m->next)
-        if (retry_eligible_locked(m,now,paced) && (!oldest || m->retry_at<oldest->retry_at)) oldest=m;
+    for (struct memory *m=deferred_memories;m;m=m->pending_next)
+        if (retry_eligible_locked(m,now,paced) && (!oldest || m->retry_at<oldest->retry_at)) {
+            oldest=m;
+            if (!m->retry_at) break;
+        }
     if (oldest) {
         if (paced) next_release_retry=now+RELEASE_RETRY_NS;
         struct memory *handles[kPIEGfxMaxReleaseMemoryBatch];
         unsigned int count=0;
         handles[count++]=oldest;
-        for (struct memory *m=memories;m && count<kPIEGfxMaxReleaseMemoryBatch;m=m->next)
+        for (struct memory *m=deferred_memories;m && count<kPIEGfxMaxReleaseMemoryBatch;m=m->pending_next)
             if (m!=oldest && gpu_target(m->info.target)==gpu_target(oldest->info.target) && retry_eligible_locked(m,now,paced))
                 handles[count++]=m;
         release_memory_batch_locked(handles,count);
@@ -635,11 +642,12 @@ static unsigned long long retry_deadline(unsigned long long monotonic,int displa
 {
     uint64_t now=gpud_platform_uptime_ns(),deadline=UINT64_MAX;
     pthread_mutex_lock(&memory_lock);
-    if (!memory_release_batches) for (struct memory *m=memories;m;m=m->next) {
+    if (!memory_release_batches) for (struct memory *m=deferred_memories;m;m=m->pending_next) {
         if (gpud_device_error(gpu_target(m->info.target)?GPUD_DEVICE_GPU:GPUD_DEVICE_DISPLAY) || !m->deferred || m->releasing ||
             (m->gpu_held && !gpu_release_window_locked()) || (display_only && !m->display_busy && !m->as_release)) continue;
         uint64_t when=m->display_busy || m->as_release || m->retry_at>next_release_retry?m->retry_at:next_release_retry;
         if (when<deadline) deadline=when;
+        if (!deadline) break;
     }
     pthread_mutex_unlock(&memory_lock);
     if (deadline==UINT64_MAX) return deadline;
@@ -652,7 +660,7 @@ void gpud_release_display_retired(void)
     uint64_t now=gpud_platform_uptime_ns();
     unsigned int due=0;
     pthread_mutex_lock(&memory_lock);
-    for (struct memory *m=memories;m;m=m->next) {
+    for (struct memory *m=deferred_memories;m;m=m->pending_next) {
         if (!m->display_busy || !m->deferred || m->releasing || m->retry_at<=now || gpud_display_holds_surface(m->identity)) continue;
         m->retry_at=now;
         due++;

@@ -12,8 +12,14 @@
 #ifndef GPUD_ACCOUNT_REPORT_NS
 #define GPUD_ACCOUNT_REPORT_NS 60000000000ULL
 #endif
+#define GPU_PAGE_BYTES 16384ULL
 struct class_allowance { unsigned long long physical,allocation,virtual; };
-struct gpud_gpu_account { unsigned int refs,class; unsigned long long committed,reserved; };
+struct reservation { struct reservation *next; unsigned long long bytes; unsigned int count; };
+struct gpud_gpu_account {
+    unsigned int refs,class;
+    unsigned long long committed,reserved;
+    struct reservation *reservations;
+};
 static pthread_mutex_t account_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct class_allowance classes[3];
 static unsigned long long device_total,display_reserve,device_used,device_limit;
@@ -41,7 +47,7 @@ void gpud_gpu_account_report(void)
     fflush(stderr);
     pthread_mutex_unlock(&account_lock);
 }
-static unsigned long long rounded(unsigned long long value) { return value&~16383ULL; }
+static unsigned long long rounded(unsigned long long value) { return value&~(GPU_PAGE_BYTES-1); }
 static unsigned long long smaller(unsigned long long a,unsigned long long b) { return a<b?a:b; }
 static int read_allowances(const char *path)
 {
@@ -55,8 +61,8 @@ static int read_allowances(const char *path)
         char name[32],tail; unsigned long long physical,allocation,virtual;
         if (sscanf(text,"%31[a-z] = %llu , %llu , %llu %c",name,&physical,&allocation,&virtual,&tail)!=4) { error=-EINVAL; break; }
         unsigned int index=!strcmp(name,"default")?0:!strcmp(name,"interactive")?1:!strcmp(name,"background")?2:3;
-        if (index==3 || (seen&(1U<<index)) || physical<16384 || physical>device_limit || allocation<16384 || allocation>physical ||
-            virtual<physical || virtual>((1ULL<<32)-(32ULL<<20)) || (physical|allocation|virtual)&16383) { error=-EINVAL; break; }
+        if (index==3 || (seen&(1U<<index)) || physical<GPU_PAGE_BYTES || physical>device_limit || allocation<GPU_PAGE_BYTES || allocation>physical ||
+            virtual<physical || virtual>((1ULL<<32)-(32ULL<<20)) || (physical|allocation|virtual)&(GPU_PAGE_BYTES-1)) { error=-EINVAL; break; }
         classes[index]=(struct class_allowance){physical,allocation,virtual}; seen|=1U<<index;
     }
     if (ferror(file)) error=-EIO;
@@ -106,13 +112,18 @@ void gpud_gpu_budget_put(struct gpud_gpu_account *budget)
     if (last) { if (budget->committed || budget->reserved || !live_budgets) abort(); live_budgets--; }
     pthread_mutex_unlock(&account_lock); if (last) free(budget);
 }
-int gpud_gpu_budget_charge(struct gpud_gpu_account *budget,unsigned long long bytes)
+static int charge_locked(struct gpud_gpu_account *budget,unsigned long long bytes)
 {
-    pthread_mutex_lock(&account_lock);
     unsigned long long limit=classes[budget->class].physical;
     int error=!bytes || budget->committed>limit || bytes>limit-budget->committed?-ENOSPC:0;
     if (error) fprintf(stderr,"pie-gpud: GPU ENOSPC limit=session_bytes used=%llu requested=%llu maximum=%llu class=%u\n",budget->committed,bytes,limit,budget->class);
     if (!error) budget->committed+=bytes;
+    return error;
+}
+int gpud_gpu_budget_charge(struct gpud_gpu_account *budget,unsigned long long bytes)
+{
+    pthread_mutex_lock(&account_lock);
+    int error=charge_locked(budget,bytes);
     pthread_mutex_unlock(&account_lock); return error;
 }
 void gpud_gpu_budget_uncharge(struct gpud_gpu_account *budget,unsigned long long bytes)
@@ -121,19 +132,40 @@ void gpud_gpu_budget_uncharge(struct gpud_gpu_account *budget,unsigned long long
     if (bytes>budget->committed) abort();
     budget->committed-=bytes; pthread_mutex_unlock(&account_lock);
 }
+static struct reservation **reservation_slot(struct gpud_gpu_account *budget,unsigned long long bytes)
+{
+    struct reservation **slot=&budget->reservations;
+    while (*slot && (*slot)->bytes!=bytes) slot=&(*slot)->next;
+    return slot;
+}
 int gpud_gpu_budget_reserve(struct gpud_gpu_account *budget,unsigned long long bytes)
 {
+    if (!bytes) return -EINVAL;
     pthread_mutex_lock(&account_lock);
     unsigned long long limit=classes[budget->class].virtual;
     int error=budget->reserved>limit || bytes>limit-budget->reserved?-ENOSPC:0;
     if (error) fprintf(stderr,"pie-gpud: GPU ENOSPC limit=session_virtual_bytes used=%llu requested=%llu maximum=%llu class=%u\n",budget->reserved,bytes,limit,budget->class);
-    if (!error) budget->reserved+=bytes;
+    if (!error) error=charge_locked(budget,GPU_PAGE_BYTES);
+    if (!error) {
+        struct reservation **slot=reservation_slot(budget,bytes);
+        if (!*slot) {
+            *slot=calloc(1,sizeof(**slot));
+            if (*slot) (*slot)->bytes=bytes;
+            else { budget->committed-=GPU_PAGE_BYTES; error=-ENOMEM; }
+        }
+        if (!error) { (*slot)->count++; budget->reserved+=bytes; }
+    }
     pthread_mutex_unlock(&account_lock); return error;
 }
 void gpud_gpu_budget_unreserve(struct gpud_gpu_account *budget,unsigned long long bytes)
 {
+    if (!bytes) return;
     pthread_mutex_lock(&account_lock);
-    if (bytes>budget->reserved) abort();
+    struct reservation **slot=reservation_slot(budget,bytes);
+    if (!*slot || bytes>budget->reserved || budget->committed<GPU_PAGE_BYTES) abort();
+    struct reservation *r=*slot;
+    if (!--r->count) { *slot=r->next; free(r); }
+    budget->committed-=GPU_PAGE_BYTES;
     budget->reserved-=bytes; pthread_mutex_unlock(&account_lock);
 }
 void gpud_gpu_budget_values(struct gpud_gpu_account *budget,unsigned long long *committed,unsigned long long *reserved)
@@ -174,7 +206,7 @@ void gpud_gpu_class_limits(const struct gpud_gpu_account *budget,unsigned int cl
     struct class_allowance allowance=classes[class<3?class:0];
     *limits=(struct gpud_gpu_memory_limits){.version=GPUD_GPU_MEMORY_LIMITS_VERSION,.size=sizeof(*limits),
         .session_bytes=allowance.physical,.allocation_bytes=allowance.allocation,.shared_connection_bytes=device_limit,.session_virtual_bytes=allowance.virtual,
-        .max_bos=GPUD_GPU_MAX_BOS,.max_jobs=GPUD_GPU_MAX_JOBS,.max_sessions=GPUD_GPU_MAX_SESSIONS,.max_shared_objects=device_object_limit,
+        .max_bos=GPUD_GPU_MAX_SESSION_BOS,.max_jobs=GPUD_GPU_MAX_JOBS,.max_sessions=GPUD_GPU_MAX_SESSIONS,.max_shared_objects=device_object_limit,
         .device_total_bytes=device_total,.display_reserve_bytes=display_reserve,.device_used_bytes=device_used,
         .available_bytes=device_used<=device_limit?device_limit-device_used:0,.session_used_bytes=budget?budget->committed:0,
         .session_reserved_bytes=budget?budget->reserved:0,.client_class=budget?budget->class:class,.live_objects=device_objects};
@@ -195,9 +227,9 @@ void gpud_gpu_account_retain(struct gpud_gpu_account *account) { if (account) gp
 void gpud_gpu_account_release(struct gpud_gpu_account *account) { gpud_gpu_budget_put(account); }
 int gpud_gpu_account_reserve(struct gpud_gpu_account *account,unsigned long long bytes)
 {
-    return account && bytes?gpud_gpu_budget_reserve(account,bytes):-EINVAL;
+    return account?gpud_gpu_budget_reserve(account,bytes):-EINVAL;
 }
 void gpud_gpu_account_unreserve(struct gpud_gpu_account *account,unsigned long long bytes)
 {
-    if (account && bytes) gpud_gpu_budget_unreserve(account,bytes);
+    if (account) gpud_gpu_budget_unreserve(account,bytes);
 }

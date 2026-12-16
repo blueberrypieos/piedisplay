@@ -24,6 +24,30 @@ Build and install:
 piedisplay-tests ships the test clients pie-gpud-displaytest,
 pie-gpud-gputest and gpud-planes, with their fixtures.
 
+## Display authorization
+
+At startup only root can acquire the display. Root can select one
+process for the login session.
+
+    pie-gpuctl authorize PID
+
+pie-gpud records the PID of that running process. For a non-root
+caller, `ACQUIRE` requires membership in `video` and that PID. Otherwise
+it returns `EACCES`. The first successful `ACQUIRE` also records the
+process's PID version from its audit token, so a later `ACQUIRE` must
+come from the same process image. The login manager authorizes its
+session leader before the leader execs the compositor, and clears the
+authorization before it reaps the leader.
+
+`pie-gpuctl authorize 0` clears the authorization. Clearing or replacing
+it leaves the current session active. Root can still acquire a free
+display. The GPU service remains available to root and members of `video`.
+
+Clients can include `<pie/gpud_display.h>` from piedisplay-dev and call
+`gpud_display_authorize(pid_t pid)`. It sends `AUTHORIZE` to the display
+service and returns zero on success, a positive display result on
+refusal or a negative errno on a local error.
+
 ## Drivers
 
 pie-gpud loads display and GPU drivers from

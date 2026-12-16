@@ -212,7 +212,10 @@ int gpud_console_set_shown(int shown);
  * it retires. It returns NULL and sets errno on failure: EINVAL for a zero
  * size or unknown flags, ENOSPC when a limit refuses the memory, and ENOMEM
  * otherwise. gpud_gpu_memory_import imports a client surface. Its segments
- * stay valid until the memory is freed. gpud_gpu_memory_on_retire calls
+ * stay valid until the memory is freed. gpud_gpu_memory_import_dma leaves
+ * pixels NULL. Use gpud_gpu_memory_cpu_map to obtain a CPU address and
+ * gpud_gpu_memory_cpu_end after each successful map. The address stays
+ * valid until the last matching end. gpud_gpu_memory_on_retire calls
  * retired once the memory has retired, as a call into the driver that
  * registered it. gpud_gpu_validate_dma checks a GPU mapping and marks the
  * memory exposed to the GPU. gpud_gpu_reach_register and gpud_gpu_reach_map
@@ -225,6 +228,8 @@ int gpud_console_set_shown(int shown);
  */
 void *gpud_gpu_alloc(unsigned long size, uint64_t mask, unsigned int flags, struct gpud_gpu_account *account, void **va);
 int gpud_gpu_memory_import(unsigned int port, struct gpud_gpu_memory *memory);
+int gpud_gpu_memory_import_dma(unsigned int port, struct gpud_gpu_memory *memory);
+int gpud_gpu_memory_cpu_map(void *handle, void **pixels);
 int gpud_gpu_memory_cpu_begin(void *handle);
 void gpud_gpu_memory_cpu_end(void *handle);
 int gpud_gpu_memory_on_retire(void *handle, void (*retired)(void *), void *context);
@@ -235,13 +240,16 @@ void gpud_gpu_reach_map(void *memory, unsigned long long space, int delta);
 /* Accounts. pie-gpud creates one account for each GPU session and passes it
  * to open. gpud_gpu_account_charge charges memory to an account once, until
  * the memory retires. It returns -EINVAL for a NULL account and for memory
- * that is releasing or deferred. Reservations hold GPU address space.
- * gpud_gpu_account_reserve returns -EINVAL for a NULL account or zero bytes,
- * and -ENOSPC over the limit. Retain an account to keep it after close. Retain, release
- * and unreserve ignore a NULL account. pie-gpud ends the process when a
- * driver unreserves more than it reserved, releases more references than it
- * holds, or releases the last reference while bytes stay reserved or
- * charged. The account totals would be wrong after that.
+ * that is releasing or deferred. gpud_gpu_account_reserve charges bytes
+ * against session_virtual_bytes and one 16 KiB page against session_bytes.
+ * It returns -EINVAL for a NULL account or zero bytes, -ENOSPC if either
+ * limit would be exceeded and -ENOMEM if the reservation record cannot be
+ * allocated. Match each successful reserve with one unreserve of the same
+ * size on the same account. This returns both charges. Unreserve ignores
+ * zero bytes. Retain an account to keep it after close. Retain, release
+ * and unreserve ignore a NULL account. pie-gpud ends the process if a
+ * nonzero unreserve lacks a matching reservation, a driver releases more
+ * references than it holds, or the last release leaves any charges.
  */
 int gpud_gpu_account_charge(struct gpud_gpu_account *account, void *memory);
 int gpud_gpu_account_reserve(struct gpud_gpu_account *account, unsigned long long bytes);
