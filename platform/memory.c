@@ -1808,18 +1808,19 @@ int gpud_surface_lookup(unsigned int port, struct gpud_surface *surface)
     const IOSurfaceABIGeometry *g=&info.geometry;
     uint64_t width=g->width, height=g->height, pitch=g->bytesPerRow, length=g->allocSize;
     uint32_t format=g->pixelFormat;
-    unsigned int bpe=format==0x52473136U?2:4;
-    if (g->planeCount || g->offset || g->bytesPerElement != bpe ||
+    unsigned int rgb565=format==0x4C353635U || format==0x52473136U;
+    unsigned int bpe=rgb565?2:4;
+    if (g->modifier || g->planeCount || g->offset || g->bytesPerElement != bpe ||
         g->elementWidth != 1 || g->elementHeight != 1 ||
-        (format != 0x58523234U && format != 0x41523234U && format != 0x42475241U && format != 0x52473136U) || !width || !height || width > 16384 || height > 16384 ||
+        (!rgb565 && format != 0x58523234U && format != 0x41523234U && format != 0x42475241U) || !width || !height || width > 16384 || height > 16384 ||
         pitch < width * bpe || pitch > UINT32_MAX || pitch % 64 ||
         pitch * height > kPIEGfxClientMemoryLimit ||
         length < ((pitch * height + 16383) & ~16383ULL) || length % 16384 || length > kPIEGfxClientMemoryLimit) error = -EINVAL;
     if (!error) *surface = (struct gpud_surface){ .length = length,
         .width = (unsigned int)width, .height = (unsigned int)height, .pitch = (unsigned int)pitch,
-        .format = format == 0x41523234U || format == 0x42475241U ? 0x34325241U : format == 0x52473136U ? 0x36314752U : 0x34325258U, .identity = info.id };
-    if (error) fprintf(stderr, "pie-gpud: rejected surface width=%llu height=%llu pitch=%llu format=%#x bytes=%llu expected linear XR24, AR24, BGRA or RG16, offset=0, pitch aligned=64, bytes at least rounded pitch*height\n",
-        (unsigned long long)width, (unsigned long long)height, (unsigned long long)pitch, format, (unsigned long long)length);
+        .format = format == 0x41523234U || format == 0x42475241U ? 0x34325241U : rgb565 ? 0x36314752U : 0x34325258U, .identity = info.id };
+    if (error) fprintf(stderr, "pie-gpud: rejected surface width=%llu height=%llu pitch=%llu format=%#x modifier=%#llx bytes=%llu expected linear XR24, AR24, BGRA, L565 or RG16, modifier=0, offset=0, pitch aligned=64, bytes at least rounded pitch*height\n",
+        (unsigned long long)width, (unsigned long long)height, (unsigned long long)pitch, format, (unsigned long long)g->modifier, (unsigned long long)length);
     return error;
 }
 int gpud_surface_pin(unsigned int port, struct gpud_surface *surface)
