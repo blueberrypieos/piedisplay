@@ -221,7 +221,7 @@ int main(int argc,char **argv)
         printf("acceptance HUD show_latches=%u hide_latches=%u result=%s\n",monitor.shown,monitor.hidden,(error || stats_result) && hud_result>=0?"request or presentation failed":gpud_acceptance_reason(hud_result));
     }
     display_request(&r,GPUD_DISPLAY_RELEASE); int released=display_call(&c,&r,&reply);
-    if (!released && fences && release && IOSurfaceTimelineGetValue(release)<frames) error=-1;
+    if (!released && fences && release && frames && IOSurfaceTimelineWait(release,frames,0,0)) error=-1;
     if (acquire_port) mach_port_deallocate(mach_task_self(),acquire_port);
     if (release_port) mach_port_deallocate(mach_task_self(),release_port);
     if (acquire) CFRelease(acquire);

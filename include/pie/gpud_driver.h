@@ -25,12 +25,20 @@
  * struct gpud_driver only grows at the end within an ABI version. pie-gpud
  * accepts a size of at least GPUD_DRIVER_V1_SIZE, the end of gpu. It copies
  * only the later fields that lie wholly within the size, and treats the rest
- * as NULL. command_check and group are such fields. Every other struct in
+ * as NULL. command_check, group and minor are such fields. Every other struct in
  * this header and in pie/gpud_platform.h is frozen within an ABI version.
  * Changing one of them, or the meaning or signature of a gpud_platform.h
  * function, needs a new GPUD_DRIVER_ABI_VERSION and a new
  * pie-gpud-driver-abi-N package name. Removing a gpud_platform.h function
  * also needs a new version.
+ *
+ * Minor versions. Set minor to GPUD_DRIVER_ABI_MINOR. A larger minor marks a
+ * change in the meaning of a gpud_platform.h function that a GPU backend
+ * must follow. pie-gpud refuses a driver with a gpu table and a minor below
+ * GPUD_DRIVER_GPU_MINOR. Minor 1: gpud_timelines_ready returns a negative
+ * error for a failed input. The job then does not run, and the driver calls
+ * gpud_timelines_fail for it. The driver also calls gpud_timelines_fail for
+ * every job that faulted, failed to submit or was cancelled.
  *
  * name is required. Every other field of struct gpud_driver may be NULL or
  * 0, which selects the built-in behaviour. A group that is set is not empty.
@@ -244,6 +252,8 @@ extern "C" {
 #endif
 
 #define GPUD_DRIVER_ABI_VERSION 1U
+#define GPUD_DRIVER_ABI_MINOR 1U
+#define GPUD_DRIVER_GPU_MINOR 1U
 #define GPUD_DRIVER_DIRECTORY "/usr/lib/pie-gpud/drivers"
 #define GPUD_DRIVER_CONSOLE_PENDING 1
 #define GPUD_DRIVER_DISPLAY_CAPS GPUD_DISPLAY_CAP_HOTPLUG
@@ -381,6 +391,7 @@ struct gpud_driver {
     const struct gpud_driver_gpu *gpu;
     int (*command_check)(int argc, char **argv);
     const char *group;
+    unsigned int minor;
 };
 #define GPUD_DRIVER_V1_SIZE (offsetof(struct gpud_driver, gpu) + sizeof(void *))
 

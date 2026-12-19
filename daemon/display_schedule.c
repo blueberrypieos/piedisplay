@@ -180,10 +180,17 @@ static struct output *find_output(unsigned int id)
     }
     return empty;
 }
+static void end_points(struct job *j,int error)
+{
+    gpud_timelines_discard(j->acquire,j->release,error);
+    j->acquire=j->release=NULL;
+}
 static int submit(struct output *o)
 {
     struct job *j=&o->pending;
-    if (revoked || j->stage!=1 || (j->acquire && !gpud_timelines_ready(j->acquire))) return 0;
+    if (revoked || j->stage!=1) return 0;
+    int ready=gpud_timelines_ready(j->acquire);
+    if (ready<=0) return ready;
     if (j->atomic.target_sequence && o->sequence+1<j->atomic.target_sequence)
         return gpud_display_vblank_arm(o->id,j->atomic.target_sequence-1,1);
     gpud_display_vblank_arm(o->id,0,1);
@@ -257,7 +264,8 @@ int gpud_display_atomic(const struct gpud_display_request *r)
     if (error) {
         for (unsigned int i=0;i<a->plane_count;i++) job.buffers[i]->queued--;
         gpud_display_discard_state(o->pending.prepared);
-        gpud_timelines_finish(job.acquire); gpud_timelines_finish(job.release); memset(&o->pending,0,sizeof(o->pending)); retired(); return error;
+        end_points(&o->pending,error);
+        memset(&o->pending,0,sizeof(o->pending)); retired(); return error;
     }
     for (unsigned int i=0;i<a->plane_count;i++) job.buffers[i]->busy=1;
     return 0;
@@ -306,7 +314,8 @@ static void finish(struct output *o,struct gpud_display_update *u)
         for (unsigned int i=0;i<j->atomic.plane_count;i++) {
             if (j->stage==1) j->buffers[i]->queued--; else j->buffers[i]->submitted--;
         }
-        gpud_timelines_finish(j->acquire); gpud_timelines_finish(j->release); gpud_display_discard_state(j->prepared);
+        end_points(j,u->result);
+        gpud_display_discard_state(j->prepared);
         __atomic_add_fetch(&stats.discarded,1,__ATOMIC_RELAXED);
         u->kind=GPUD_DISPLAY_DISCARDED;
     }
@@ -433,7 +442,7 @@ void gpud_display_schedule_close(void)
             for (unsigned int n=0;n<j->atomic.plane_count;n++) {
                 if (j->stage==1) j->buffers[n]->queued--; else j->buffers[n]->submitted--;
             }
-            gpud_timelines_finish(j->acquire); gpud_timelines_finish(j->release); gpud_display_discard_state(j->prepared);
+            end_points(j,-ECANCELED); gpud_display_discard_state(j->prepared);
         }
     }
     retired();

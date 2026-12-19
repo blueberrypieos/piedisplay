@@ -14,6 +14,7 @@
 #include "gpud_loop.h"
 #include "gpud_death.h"
 #include "gpud_driver_host.h"
+#include "gpud_timeline.h"
 static int maintenance_error;
 static unsigned long long stable_from;
 static unsigned long long monotonic_ns(void)
@@ -55,7 +56,7 @@ static void maintenance(void *context, unsigned long long now)
         if (error && !gpud_console_memory_short(error) && gpud_display_available())
             fprintf(stderr, "pie-gpud: display console maintenance result=%d\n", error);
     }
-    if (gpud_interrupt_errors() || gpud_memory_errors() || gpud_scheduling_errors()) maintenance_error = -5;
+    if (gpud_interrupt_errors() || gpud_memory_errors() || gpud_scheduling_errors() || gpud_timelines_retry()) maintenance_error = -5;
     if (gpud_retry_deadline(now) <= now) gpud_retry_buffers();
     gpud_driver_starts_settle(stable_from,now,gpud_gpu_service_initialized());
     arm_retry(now);

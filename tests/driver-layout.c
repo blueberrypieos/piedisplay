@@ -104,7 +104,7 @@ _Static_assert(offsetof(struct gpud_driver_gpu,suspend)==160,"gpud_driver_gpu.su
 _Static_assert(offsetof(struct gpud_driver_gpu,resume)==168,"gpud_driver_gpu.resume ABI");
 _Static_assert(offsetof(struct gpud_driver_gpu,info)==176,"gpud_driver_gpu.info ABI");
 _Static_assert(offsetof(struct gpud_driver_gpu,private_check)==184,"gpud_driver_gpu.private_check ABI");
-_Static_assert(sizeof(struct gpud_driver)==192,"gpud_driver ABI");
+_Static_assert(sizeof(struct gpud_driver)==200,"gpud_driver ABI");
 _Static_assert(offsetof(struct gpud_driver,abi)==0,"gpud_driver.abi ABI");
 _Static_assert(offsetof(struct gpud_driver,size)==4,"gpud_driver.size ABI");
 _Static_assert(offsetof(struct gpud_driver,name)==8,"gpud_driver.name ABI");
@@ -131,6 +131,7 @@ _Static_assert(offsetof(struct gpud_driver,console_pending)==160,"gpud_driver.co
 _Static_assert(offsetof(struct gpud_driver,gpu)==168,"gpud_driver.gpu ABI");
 _Static_assert(offsetof(struct gpud_driver,command_check)==176,"gpud_driver.command_check ABI");
 _Static_assert(offsetof(struct gpud_driver,group)==184,"gpud_driver.group ABI");
+_Static_assert(offsetof(struct gpud_driver,minor)==192,"gpud_driver.minor ABI");
 _Static_assert(sizeof(struct gpud_framebuffer)==40,"gpud_framebuffer ABI");
 _Static_assert(offsetof(struct gpud_framebuffer,address)==0,"gpud_framebuffer.address ABI");
 _Static_assert(offsetof(struct gpud_framebuffer,length)==8,"gpud_framebuffer.length ABI");

@@ -1,3 +1,25 @@
+piedisplay (5) blueberry-pie-os; urgency=medium
+
+  * Fail the output points of a GPU job when one of its input points
+    failed, when its session closes before it finishes, or when the GPU
+    fails. Signal them only when the job succeeded.
+  * Add gpud_timelines_fail for drivers. It ends a job's timeline set and
+    fails its output points.
+  * Do not present a display job whose acquire point failed, and fail its
+    release point. Check the acquire point of a waiting job also when the
+    job is cancelled.
+  * Accept a new output point only above the highest pending point of its
+    timeline, failed points included.
+  * Retry unresolved timeline points every second, also while the GPU is
+    idle. Stop pie-gpud when they stay unresolved for 10 retries.
+  * Add driver ABI minor 1, and refuse a GPU driver below it. Breaks
+    piegpu-core before version 4.
+  * Wake on failed timeline notifications.
+  * Add pie-gpud-gputest fenceabort. It fails a chain's input point and
+    checks that another process sees the chain's output point fail.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 12:00:00 +0000
+
 piedisplay (4) blueberry-pie-os; urgency=medium
 
   * Finish the GPU service shutdown when the last session closes while it

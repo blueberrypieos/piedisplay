@@ -143,6 +143,7 @@ static void closing(struct client *c,int dead)
         gpud_phase("gpu.client.closing",c->serial,dead);
         fprintf(stderr,"pie-gpud: GPU retiring session=%llu pid=%u dead=%d\n",(unsigned long long)c->serial,c->audit.val[5],dead);
         c->closing=1;
+        gpud_timelines_cancel_session(c->serial,-ECANCELED);
         gpud_gpu_cancel(c->backend);
         cancel_waits(c,dead?-EIO:-ECANCELED);
     }

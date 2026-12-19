@@ -274,15 +274,21 @@ int gpud_gpu_requests_pending(void);
 
 /* Fences. gpud_timelines_create_gpu makes a set of input and output timeline
  * points for a GPU session. With no points it stores NULL.
- * gpud_timelines_ready is true once the inputs have signalled.
- * gpud_timelines_finish ends and frees the set, signals its outputs in order
- * and returns 0, or -EIO when a timeline call failed. The set is not valid
- * after finish.
+ * gpud_timelines_ready returns 1 once the inputs have signalled, 0 while one
+ * is not reached, and a negative error once one failed. A set fails when an
+ * input fails, when its session closes, or when the GPU fails.
+ * gpud_timelines_finish ends and frees the set. It signals the outputs in
+ * order and returns 0. For a failed set it fails the outputs and returns the
+ * set's error. It returns -EIO when a timeline call failed.
+ * gpud_timelines_fail ends the set like finish, but fails its outputs. Call
+ * it for a job that faulted or did not run. It returns error, or -ECANCELED
+ * when error is not negative. The set is not valid after either call.
  */
 int gpud_timelines_create_gpu(unsigned long long session, const struct gpud_timeline_point *inputs, unsigned int in_count,
     const struct gpud_timeline_point *outputs, unsigned int out_count, void **result);
 int gpud_timelines_ready(void *set);
 int gpud_timelines_finish(void *set);
+int gpud_timelines_fail(void *set, int error);
 #ifdef __cplusplus
 }
 #endif

@@ -68,6 +68,7 @@ _gpud_should_stop
 _gpud_surface_pin
 _gpud_threads_drain
 _gpud_timelines_create_gpu
+_gpud_timelines_fail
 _gpud_timelines_finish
 _gpud_timelines_ready
 _main

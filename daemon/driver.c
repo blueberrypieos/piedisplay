@@ -90,7 +90,7 @@ static const struct gpud_driver_gpu builtin_gpu = {
     gpu_suspend, gpu_resume, gpu_info_none, NULL,
 };
 static const struct gpud_driver builtin = {
-    .abi = GPUD_DRIVER_ABI_VERSION, .size = sizeof(struct gpud_driver), .name = "none",
+    .abi = GPUD_DRIVER_ABI_VERSION, .size = sizeof(struct gpud_driver), .name = "none", .minor = GPUD_DRIVER_ABI_MINOR,
     .runtime_stop = builtin_runtime_stop, .error = builtin_error,
     .command = builtin_command, .console_quiesce = builtin_console_quiesce,
     .console_status = builtin_console_status, .console_check = builtin_console_status,
@@ -158,6 +158,8 @@ const char *gpud_driver_check(const struct gpud_driver *d)
     if ((d->console_status || d->console_check) && !(d->console_status && d->console_check)) return "incomplete console hooks";
     if (d->size >= offsetof(struct gpud_driver, group) + sizeof(d->group) && d->group && !d->group[0])
         return "driver group has no name";
+    if (d->gpu && (d->size < offsetof(struct gpud_driver, minor) + sizeof(d->minor) || d->minor < GPUD_DRIVER_GPU_MINOR))
+        return "GPU backend predates timeline failure";
     return NULL;
 }
 static int by_name(const struct dirent **a, const struct dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
@@ -236,6 +238,7 @@ static const char *open_bundle(struct candidate *c, void **result, const void **
         if (driver->size >= offsetof(struct gpud_driver, field) + sizeof(c->table.field)) c->table.field = driver->field
         LATER(command_check);
         LATER(group);
+        LATER(minor);
 #undef LATER
         problem = gpud_driver_check(&c->table);
     }

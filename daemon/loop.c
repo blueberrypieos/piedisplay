@@ -152,8 +152,9 @@ unsigned int gpud_loop_take(unsigned int loop) { return gpud_loop_drain(&loops[l
 int gpud_loop_notification(unsigned int loop, const void *message, unsigned int size)
 {
     const mach_msg_header_t *header = message;
+    kern_return_t result = 0;
     return header->msgh_local_port == loops[loop].timeline &&
-        IOSurfaceTimelineParseNotification(header, size, NULL, NULL, NULL);
+        IOSurfaceTimelinePIEParseNotification(header, size, NULL, NULL, NULL, &result);
 }
 void gpud_loop_request(unsigned int loop, unsigned int opcode)
 {

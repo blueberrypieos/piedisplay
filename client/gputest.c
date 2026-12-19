@@ -124,6 +124,7 @@ static bool rpc(struct gpud_gpu_call *call,mach_port_t surface,struct gpud_gpu_r
     return rpc_fenced(call,surface,NULL,NULL,out,expected);
 }
 static IOSurfaceTimelineRef fence_input,fence_output;
+static bool fence_abort;
 static mach_port_t fence_ports[FENCE_TEST_PORTS];
 static uint64_t fence_sequence;
 static bool fence_submission,fence_hold;
@@ -357,12 +358,15 @@ static bool complete_status(uint64_t job,uint64_t wanted_cookie,int expected)
         (unsigned long long)e->session,(unsigned long long)session,(unsigned long long)e->job,(unsigned long long)job,(unsigned long long)e->cookie,(unsigned long long)wanted_cookie,e->reserved);
     valid=check("completion status",expected<0?(e->result==0 || e->result==5 || e->result==62 || e->result==110 || e->result==125):e->result==(unsigned int)expected,
         "job=%llu result=%u expected=%d or reset errors when negative",(unsigned long long)job,e->result,expected) && valid;
-    if (fence_submission) valid=check("completed output point",!IOSurfaceTimelineWait(fence_output,fence_sequence,0,1000000000ULL),
-        "value=%llu reached=%llu",(unsigned long long)fence_sequence,(unsigned long long)IOSurfaceTimelineGetValue(fence_output)) && valid;
+    if (fence_submission) {
+        kern_return_t waited=IOSurfaceTimelineWait(fence_output,fence_sequence,0,1000000000ULL);
+        valid=check(fence_abort?"failed output point":"completed output point",waited==(fence_abort?kIOReturnAborted:KERN_SUCCESS),
+            "value=%llu reached=%llu result=%#x",(unsigned long long)fence_sequence,(unsigned long long)IOSurfaceTimelineGetValue(fence_output),waited) && valid;
+    }
     mach_msg_destroy(&e->header); return valid;
 }
 static bool complete(uint64_t job,uint64_t wanted_cookie,bool hung)
-{ return complete_status(job,wanted_cookie,hung?-1:0); }
+{ return complete_status(job,wanted_cookie,hung?-1:fence_abort?GPUD_GPU_CANCELLED:0); }
 static bool submit(struct gpud_gpu_call *c,struct gpud_gpu_result_data *r)
 {
     c->cookie=++cookie;
@@ -408,7 +412,9 @@ static bool panfrost_sample(struct bo *destination,uint32_t offset,uint32_t firs
     struct gpud_gpu_call call={.opcode=GPUD_GPU_PANFROST_SUBMIT,.bo_count=2,.bos={code.handle,destination->handle}};
     call.args.panfrost_submit=(struct gpud_gpu_panfrost_submit){.jc=code.offset,.bo_handle_count=2};
     struct gpud_gpu_result_data reply;
-    if (!submit(&call,&reply) || !complete(reply.job,call.cookie,false) || !wait_bo(destination->handle,1000000000,0) || !bo_lock(destination)) goto out;
+    if (!submit(&call,&reply) || !complete(reply.job,call.cookie,false)) goto out;
+    if (fence_abort) { valid=true; goto out; }
+    if (!wait_bo(destination->handle,1000000000,0) || !bo_lock(destination)) goto out;
     valid=check("Panfrost write-value chain",words[0]==first && words[1]==second && words[2]==guard,
         "values=%#x,%#x,%#x expected=%#x,%#x,%#x",words[0],words[1],words[2],first,second,guard);
 out:
@@ -466,7 +472,9 @@ static bool panfrost_queued(unsigned int action)
         if (!check("release queued gate",!IOSurfaceTimelineSignal(input,1),"expected reached value=1")) goto out;
         valid=complete_status(reply.job,call.cookie,0);
     }
-    valid=check("queued output resolves",!IOSurfaceTimelineWait(output,1,0,1000000000ULL),"reached=%llu expected=1",(unsigned long long)IOSurfaceTimelineGetValue(output)) && valid;
+    kern_return_t waited=IOSurfaceTimelineWait(output,1,0,1000000000ULL);
+    valid=check(action==1?"queued output fails":"queued output resolves",waited==(action==1?kIOReturnAborted:KERN_SUCCESS),
+        "result=%#x reached=%llu expected=1",waited,(unsigned long long)IOSurfaceTimelineGetValue(output)) && valid;
     if (action==1) valid=check("close leaves input unreached",!IOSurfaceTimelineGetValue(input),"reached=%llu expected=0",(unsigned long long)IOSurfaceTimelineGetValue(input)) && valid;
     if (!bo_lock(&destination)) { valid=false; goto out; }
     const volatile uint32_t *words=(const volatile uint32_t *)destination.map;
@@ -533,7 +541,9 @@ static bool tfu_job(unsigned int round)
     if (!check("TFU arguments",tfu_args(&c.args.tfu,src.offset,dst.offset,width,height),"version=%d expected=42|71 width=%u expected multiple 32 height=%u expected multiple 8",v3d_ver,width,height)) goto out;
     if (!bo_unlock(&src) || !bo_unlock(&dst)) goto out;
     struct gpud_gpu_result_data reply;
-    if (!submit(&c,&reply) || !complete(reply.job,c.cookie,false) || !wait_bo(dst.handle,1000000000,0) || !bo_lock(&dst) || !bo_lock(&src)) goto out;
+    if (!submit(&c,&reply) || !complete(reply.job,c.cookie,false)) goto out;
+    if (fence_abort) { valid=true; goto out; }
+    if (!wait_bo(dst.handle,1000000000,0) || !bo_lock(&dst) || !bo_lock(&src)) goto out;
     unsigned int bad=0;
     for (unsigned int i=0;i<words;i++) {
         unsigned int offset=tfu_out_word(i,width,height);
@@ -1071,6 +1081,8 @@ static bool fence_worker_prepare(unsigned int role)
     if (role==2) {
         mach_port_t gate=fence_ports[0]; fence_ports[0]=fence_ports[1]; fence_ports[1]=fence_ports[2]; fence_ports[2]=gate;
     }
+    const char *abort_mode=getenv("GPUD_FENCE_TEST_ABORT");
+    fence_abort=abort_mode && !strcmp(abort_mode,"1");
     fence_input=IOSurfaceTimelineLookupFromMachPort(fence_ports[0]);
     fence_output=IOSurfaceTimelineLookupFromMachPort(fence_ports[1]);
     if (!check("shared timeline lookup",fence_input && fence_output,"input=%p output=%p expected non-NULL",fence_input,fence_output)) return false;
@@ -1081,7 +1093,7 @@ static bool fence_worker_prepare(unsigned int role)
     fence_submission=true; fence_hold=true; fence_sequence=0;
     return true;
 }
-static bool fence_chain(const char *self,bool killed)
+static bool fence_chain(const char *self,bool killed,bool aborted)
 {
     if (!require_fences()) return false;
     struct fence_exchange exchange={0};
@@ -1091,7 +1103,8 @@ static bool fence_chain(const char *self,bool killed)
     bool valid=false;
     int error=fence_exchange_open(&exchange);
     if (!check("fence rendezvous",!error,"result=%#x expected=0",error)) goto out;
-    if (!check("fence child environment",!setenv("GPUD_FENCE_TEST_SERVICE",exchange.name,1),"errno=%d expected=0",errno)) goto out;
+    if (!check("fence child environment",!setenv("GPUD_FENCE_TEST_SERVICE",exchange.name,1) &&
+        (!aborted || !setenv("GPUD_FENCE_TEST_ABORT","1",1)),"errno=%d expected=0",errno)) goto out;
     for (unsigned int i=0;i<3;i++) {
         timelines[i]=IOSurfaceTimelineCreate(0);
         if (!check("chain timeline",timelines[i]!=NULL,"index=%u expected timeline",i)) goto out;
@@ -1116,13 +1129,15 @@ static bool fence_chain(const char *self,bool killed)
         bool joined=join(&children[0],true); children[0].pid=0;
         if (!joined) goto out;
         error=IOSurfaceTimelineWait(timelines[1],1,0,10000000000ULL);
-        valid=check("dead client output resolves",!error,"result=%#x reached=%llu expected=0,1",error,(unsigned long long)IOSurfaceTimelineGetValue(timelines[1])) &&
+        valid=check("dead client output fails",error==kIOReturnAborted,"result=%#x expected=%#x reached=%llu expected=1",error,kIOReturnAborted,(unsigned long long)IOSurfaceTimelineGetValue(timelines[1])) &&
             check("death does not signal the input",IOSurfaceTimelineGetValue(timelines[0])==0,"input=%llu expected=0",(unsigned long long)IOSurfaceTimelineGetValue(timelines[0]));
     } else {
-        if (!check("release chain gate",!IOSurfaceTimelineSignal(timelines[0],1),"expected success")) goto out;
+        error=aborted?IOSurfaceTimelineFail(timelines[0],1):IOSurfaceTimelineSignal(timelines[0],1);
+        if (!check(aborted?"fail chain gate":"release chain gate",!error,"result=%#x expected success",error)) goto out;
         for (unsigned int i=0;i<count;i++) if (!start(&children[i])) goto out;
         error=IOSurfaceTimelineWait(timelines[2],1,0,10000000000ULL);
-        if (!check("chain reaches final point",!error,"result=%#x reached=%llu expected=0,1",error,(unsigned long long)IOSurfaceTimelineGetValue(timelines[2]))) goto out;
+        if (!check(aborted?"chain fails final point":"chain reaches final point",error==(aborted?kIOReturnAborted:KERN_SUCCESS),
+            "result=%#x reached=%llu expected=1",error,(unsigned long long)IOSurfaceTimelineGetValue(timelines[2]))) goto out;
         valid=true;
         for (unsigned int i=0;i<count;i++) { bool joined=join(&children[i],false); children[i].pid=0; valid=joined && valid; }
     }
@@ -1132,7 +1147,7 @@ out:
         if (MACH_PORT_VALID(ports[i])) mach_port_deallocate(mach_task_self(),ports[i]);
         if (timelines[i]) CFRelease(timelines[i]);
     }
-    unsetenv("GPUD_FENCE_TEST_SERVICE");
+    unsetenv("GPUD_FENCE_TEST_SERVICE"); unsetenv("GPUD_FENCE_TEST_ABORT");
     fence_exchange_close(&exchange);
     return valid;
 }
@@ -1182,13 +1197,13 @@ int main(int argc,char **argv)
     unsigned long count=argc>2?strtoul(argv[2],NULL,10):1,parallel=argc>3?strtoul(argv[3],NULL,10):1;
     if (!count || count>100000 || !parallel || parallel>GPUD_GPU_MAX_SESSIONS) goto usage;
     bool fence_stress=!strcmp(argv[1],"fencestress"),fenced_worker=!strcmp(argv[1],"_fence_worker");
-    bool fences=!strcmp(argv[1],"fences"),fence_killed=!strcmp(argv[1],"fencekill"),timeline_worker=!strcmp(argv[1],"_fence");
+    bool fences=!strcmp(argv[1],"fences"),fence_killed=!strcmp(argv[1],"fencekill"),fence_aborted=!strcmp(argv[1],"fenceabort"),timeline_worker=!strcmp(argv[1],"_fence");
     bool jobs=!strcmp(argv[1],"jobs") || fence_stress,stress=!strcmp(argv[1],"bostress"),killed=!strcmp(argv[1],"killmid"),reset=!strcmp(argv[1],"reset");
     bool buffer_worker=!strcmp(argv[1],"_bo_worker"),probe=!strcmp(argv[1],"_bo_probe"),limit=!strcmp(argv[1],"bolimit");
     bool worker=!strcmp(argv[1],"_worker") || fenced_worker || buffer_worker || probe,kill_worker=!strcmp(argv[1],"_kill"),protocol=!strcmp(argv[1],"protocol"),status=!strcmp(argv[1],"stats");
     bool unavailable=!strcmp(argv[1],"unavailable"),denied=!strcmp(argv[1],"denied"),internal=worker || kill_worker || timeline_worker;
     bool info=!strcmp(argv[1],"info");
-    if ((!jobs && !stress && !limit && !killed && !reset && !internal && !protocol && !status && !unavailable && !denied && !fences && !fence_killed && !info) ||
+    if ((!jobs && !stress && !limit && !killed && !reset && !internal && !protocol && !status && !unavailable && !denied && !fences && !fence_killed && !fence_aborted && !info) ||
         (jobs?argc!=4:stress||internal?argc!=3:argc!=2) || (timeline_worker && count>3)) goto usage;
     bool valid=connect_service();
     if (valid && !info && !status && !unavailable && !denied) valid=backend_info();
@@ -1216,7 +1231,7 @@ int main(int argc,char **argv)
             else if (valid && probe) valid=probe_session();
             else if (valid && worker) valid=worker_gate(true) && rounds((unsigned int)count);
             else if (valid && timeline_worker) valid=fence_worker_prepare((unsigned int)count) && tfu_job((unsigned int)count);
-            else if (valid && (fences || fence_killed)) valid=fence_chain(argv[0],fence_killed);
+            else if (valid && (fences || fence_killed || fence_aborted)) valid=fence_chain(argv[0],fence_killed,fence_aborted);
             else if (valid && kill_worker) valid=worker_gate(false) && (backend_driver==GPUD_GPU_DRIVER_PANFROST?panfrost_queued(2):cl_job(0xff556677U,true,3,0));
             else if (valid && stress) valid=churn((unsigned int)count);
             else if (valid && limit) valid=buffer_limit(argv[0]);
@@ -1229,7 +1244,7 @@ int main(int argc,char **argv)
     }
     if (!internal && !status && !unavailable && !denied && !info && transport_ok) {
         bool measured=get_stats(&after);
-        bool checked=measured && (jobs || stress || limit || protocol || fences || fence_killed);
+        bool checked=measured && (jobs || stress || limit || protocol || fences || fence_killed || fence_aborted);
         if (checked && baseline.sessions && after.resets!=before.resets)
             printf("gputest: resets before=%llu after=%llu with other clients; this test's jobs checked their own results\n",
                 (unsigned long long)before.resets,(unsigned long long)after.resets);
@@ -1240,6 +1255,6 @@ int main(int argc,char **argv)
     printf("gputest: %s mode=%s pid=%d checks=%u failures=%u\n",valid && !failures?"PASS":"FAIL",argv[1],getpid(),checks,failures);
     return valid && !failures?0:1;
 usage:
-    fprintf(stderr,"usage: pie-gpud-gputest jobs N PARALLEL | fencestress N PARALLEL | fences | fencekill | bostress N | bolimit | killmid | reset | protocol | stats | info | unavailable | denied\n");
+    fprintf(stderr,"usage: pie-gpud-gputest jobs N PARALLEL | fencestress N PARALLEL | fences | fencekill | fenceabort | bostress N | bolimit | killmid | reset | protocol | stats | info | unavailable | denied\n");
     return 2;
 }
