@@ -25,6 +25,7 @@
 #include "gpud_gpu_suspend.h"
 #define EVENT_RETRY_NS 1000000ULL
 #define EVENT_RETRY_MAX_NS 64000000ULL
+#define STOP_POLL_NS 10000000ULL
 struct completion {
     unsigned long long job, cookie;
     int result;
@@ -435,6 +436,10 @@ static void maintenance(void *context, unsigned long long now)
     }
     maintenance_arm(now);
 }
+static unsigned long long add_ns(unsigned long long time,unsigned long long span)
+{
+    return time>~0ULL-span?~0ULL:time+span;
+}
 static void *serve(void *unused)
 {
     (void)unused;
@@ -451,11 +456,12 @@ static void *serve(void *unused)
     if (gpud_loop_timer_set(GPUD_LOOP_GPU,0,maintenance_at,maintenance,NULL)) maintenance_at=~0ULL;
     for (;;) {
         int stop=gpud_gpu_service_stopping();
-        unsigned int active=0;
-        for (unsigned int i=0;i<GPUD_GPU_MAX_SESSIONS;i++) if (clients[i].backend) { active++; if (stop) closing(&clients[i],1); }
+        if (stop) for (unsigned int i=0;i<GPUD_GPU_MAX_SESSIONS;i++) if (clients[i].backend) closing(&clients[i],1);
         audit_clients(now_ns());
         poll_clients();
         if (gpud_gpu_suspend_pending()) gpud_gpu_suspend_run();
+        unsigned int active=0;
+        for (unsigned int i=0;i<GPUD_GPU_MAX_SESSIONS;i++) if (clients[i].backend) active++;
         if (stop && !active) break;
         union {
             struct gpud_gpu_request request;
@@ -466,7 +472,11 @@ static void *serve(void *unused)
         for (unsigned int i=0;i<sizeof(waiters)/sizeof(waiters[0]);i++)
             if (waiters[i].object && waiters[i].deadline<deadline) deadline=waiters[i].deadline;
         maintenance_arm(gpud_loop_now());
-        gpud_loop_unbounded(GPUD_LOOP_GPU,hardware_error || gpud_gpu_quiet());
+        if (stop) {
+            unsigned long long poll=add_ns(gpud_loop_now(),STOP_POLL_NS);
+            if (poll<deadline) deadline=poll;
+        }
+        gpud_loop_unbounded(GPUD_LOOP_GPU,!stop && (hardware_error || gpud_gpu_quiet()));
         if (gpud_loop_step(GPUD_LOOP_GPU,&incoming,sizeof(incoming),deadline))
             __atomic_store_n(&fatal,1,__ATOMIC_RELEASE);
     }
