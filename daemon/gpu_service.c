@@ -23,6 +23,7 @@
 #include "gpud_loop.h"
 #include "gpud_death.h"
 #include "gpud_gpu_suspend.h"
+#include "gpud_settings.h"
 #define EVENT_RETRY_NS 1000000ULL
 #define EVENT_RETRY_MAX_NS 64000000ULL
 #define STOP_POLL_NS 10000000ULL
@@ -143,6 +144,7 @@ static void closing(struct client *c,int dead)
         gpud_phase("gpu.client.closing",c->serial,dead);
         fprintf(stderr,"pie-gpud: GPU retiring session=%llu pid=%u dead=%d\n",(unsigned long long)c->serial,c->audit.val[5],dead);
         c->closing=1;
+        gpud_gpu_publish_outputs(c->backend);
         gpud_timelines_cancel_session(c->serial,-ECANCELED);
         gpud_gpu_cancel(c->backend);
         cancel_waits(c,dead?-EIO:-ECANCELED);
@@ -270,21 +272,61 @@ static void poll_clients(void)
         memset(w,0,sizeof(*w));
     }
 }
-static unsigned long long opcode_count[GPUD_GPU_GET_MEMORY_LIMITS+2],opcode_ns[GPUD_GPU_GET_MEMORY_LIMITS+2];
+static unsigned long long opcode_count[GPUD_GPU_SET_CLOCK+2],opcode_ns[GPUD_GPU_SET_CLOCK+2];
 static int opcode_stats;
 static void opcode_record(unsigned int opcode,unsigned long long ns)
 {
-    unsigned int bucket=opcode>=GPUD_GPU_HELLO && opcode<=GPUD_GPU_GET_MEMORY_LIMITS?opcode:GPUD_GPU_GET_MEMORY_LIMITS+1;
+    unsigned int bucket=opcode>=GPUD_GPU_HELLO && opcode<=GPUD_GPU_SET_CLOCK?opcode:GPUD_GPU_SET_CLOCK+1;
     __atomic_add_fetch(&opcode_count[bucket],1,__ATOMIC_RELAXED);
     __atomic_add_fetch(&opcode_ns[bucket],ns,__ATOMIC_RELAXED);
 }
 static void opcode_report(unsigned long long elapsed)
 {
-    for (unsigned int i=0;i<GPUD_GPU_GET_MEMORY_LIMITS+2;i++) {
+    for (unsigned int i=0;i<GPUD_GPU_SET_CLOCK+2;i++) {
         unsigned long long count=__atomic_exchange_n(&opcode_count[i],0,__ATOMIC_RELAXED);
         unsigned long long ns=__atomic_exchange_n(&opcode_ns[i],0,__ATOMIC_RELAXED);
         if (count) fprintf(stderr,"pie-gpud: opcode=%u requests_hz=%.2f handler_wall_us_each=%.1f\n",i,count*1e9/elapsed,ns/1e3/count);
     }
+}
+static int clock_get(struct gpud_gpu_clock *clock)
+{
+    if (hardware_error) return hardware_error;
+    if (!backend_ready) return -ENODEV;
+    struct gpud_driver_clock driver;
+    int error=gpud_gpu_clock_get(&driver);
+    if (error) return error;
+    struct gpud_settings settings;
+    gpud_settings_get(&settings);
+    *clock=(struct gpud_gpu_clock){.rate_hz=driver.rate_hz,.minimum_hz=driver.minimum_hz,.maximum_hz=driver.maximum_hz,
+        .saved_hz=settings.gpu_clock_hz,.preset_count=driver.count};
+    memcpy(clock->presets,driver.presets,driver.count*sizeof(clock->presets[0]));
+    return 0;
+}
+static int clock_set(unsigned long long hz,unsigned int pid)
+{
+    struct gpud_gpu_clock clock;
+    int error=clock_get(&clock);
+    if (error) return error;
+    int preset=!hz;
+    for (unsigned int i=0;i<clock.preset_count;i++) if (clock.presets[i]==hz) preset=1;
+    if (!preset) return -EINVAL;
+    for (unsigned int i=0;i<GPUD_GPU_MAX_SESSIONS;i++) if (clients[i].backend && !gpud_gpu_idle(clients[i].backend)) return -EBUSY;
+    error=gpud_settings_set_gpu_clock(hz);
+    if (!error) {
+        error=gpud_gpu_clock_set(hz);
+        if (error && gpud_settings_set_gpu_clock(clock.saved_hz)) {
+            fprintf(stderr,"pie-gpud: GPU clock setting rollback failed pid=%u\n",pid);
+            error=-EIO;
+        }
+    } else error=-EIO;
+    fprintf(stderr,"pie-gpud: GPU clock request=%llu pid=%u result=%d\n",hz,pid,error);
+    return error;
+}
+void gpud_gpu_clock_rejected(unsigned long long requested,unsigned long long accepted,int error)
+{
+    fprintf(stderr,"pie-gpud: GPU clock request=%llu rejected on resume result=%d; using %llu\n",requested,error,accepted);
+    int saved=gpud_settings_set_gpu_clock(accepted);
+    if (saved) fprintf(stderr,"pie-gpud: GPU clock setting rollback result=%d\n",saved);
 }
 static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit)
 {
@@ -300,7 +342,11 @@ static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit
     if (!hardware_error) reply.data.capabilities|=GPUD_GPU_CAP_AVAILABLE|info->capabilities;
     reply.data.server_version=GPUD_GPU_VERSION;
     reply.data.result=gpud_gpu_validate(request);
-    if (!reply.data.result && (!audit || zero(audit,sizeof(*audit)) || !gpud_video_authorized(audit)))
+    if (!reply.data.result && audit && !zero(audit,sizeof(*audit)) &&
+        request->call.opcode==GPUD_GPU_SET_CLOCK && audit->val[1])
+        reply.data.result=GPUD_GPU_PERM;
+    if (!reply.data.result && (!audit || zero(audit,sizeof(*audit)) ||
+        (request->call.opcode!=GPUD_GPU_GET_CLOCK && !gpud_video_authorized(audit))))
         reply.data.result=GPUD_GPU_ACCESS;
     if (reply.data.result) { respond(&reply); return; }
     if (__atomic_load_n(&fatal,__ATOMIC_ACQUIRE) || __atomic_load_n(&stopping,__ATOMIC_ACQUIRE)) {
@@ -319,6 +365,8 @@ static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit
     else if (call->opcode==GPUD_GPU_GET_MEMORY_LIMITS) {
         gpud_gpu_class_limits(c?c->account:NULL,(unsigned int)call->args.values[0],&reply.data.args.memory_limits);
     }
+    else if (call->opcode==GPUD_GPU_GET_CLOCK) error=clock_get(&reply.data.args.clock);
+    else if (call->opcode==GPUD_GPU_SET_CLOCK) error=audit->val[1]?-EPERM:clock_set(call->args.clock.saved_hz,audit->val[5]);
     else if (call->opcode==GPUD_GPU_STATS) {
         stats(&reply.data.stats);
         if (hardware_error) reply.data.capabilities=GPUD_GPU_CAP_TIMELINES|GPUD_GPU_CAP_MEMORY_LIMITS|
@@ -441,6 +489,14 @@ static unsigned long long add_ns(unsigned long long time,unsigned long long span
 {
     return time>~0ULL-span?~0ULL:time+span;
 }
+static void restore_clock(void)
+{
+    struct gpud_settings settings;
+    gpud_settings_get(&settings);
+    if (!settings.gpu_clock_hz) return;
+    int error=gpud_gpu_clock_set(settings.gpu_clock_hz);
+    fprintf(stderr,"pie-gpud: GPU clock saved=%llu result=%d%s\n",settings.gpu_clock_hz,error,error?"; using auto":"");
+}
 static void *serve(void *unused)
 {
     (void)unused;
@@ -448,7 +504,7 @@ static void *serve(void *unused)
         unsigned long long began=now_ns();
         hardware_error=gpud_gpu_initialize();
         if (hardware_error) fprintf(stderr,"pie-gpud: GPU backend initialization result=%d expected=0; display service remains enabled\n",hardware_error);
-        else { backend_ready=1; fprintf(stderr,"pie-gpud: GPU backend initialized elapsed_ns=%llu\n",now_ns()-began); }
+        else { backend_ready=1; fprintf(stderr,"pie-gpud: GPU backend initialized elapsed_ns=%llu\n",now_ns()-began); restore_clock(); }
     }
     __atomic_store_n(&initialized,1,__ATOMIC_RELEASE);
     gpud_loop_stats(GPUD_LOOP_GPU,0);

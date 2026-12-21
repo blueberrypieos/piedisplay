@@ -4,7 +4,9 @@
 #include <stddef.h>
 #include "pie/gpud_gpu.h"
 _Static_assert(sizeof(union gpud_gpu_args)==384,"GPU payload size");
-_Static_assert(GPUD_GPU_GET_BACKEND==20 && GPUD_GPU_PANFROST_SUBMIT==22 && GPUD_GPU_PANFROST_CREATE_HEAP==23 && GPUD_GPU_GET_MEMORY_LIMITS==24,"appended GPU opcodes");
+_Static_assert(GPUD_GPU_GET_BACKEND==20 && GPUD_GPU_PANFROST_SUBMIT==22 && GPUD_GPU_PANFROST_CREATE_HEAP==23 && GPUD_GPU_GET_MEMORY_LIMITS==24 &&
+    GPUD_GPU_GET_CLOCK==25 && GPUD_GPU_SET_CLOCK==26,"appended GPU opcodes");
+_Static_assert(sizeof(struct gpud_gpu_clock)==296 && offsetof(struct gpud_gpu_clock,presets)==40,"GPU clock size");
 _Static_assert(sizeof(struct gpud_gpu_backend_info)==56,"backend metadata size");
 _Static_assert(sizeof(struct gpud_gpu_panfrost_submit)==40,"Panfrost submit size");
 _Static_assert(sizeof(struct gpud_gpu_heap_create)==16,"private heap request size");

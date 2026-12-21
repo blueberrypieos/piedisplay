@@ -1,3 +1,28 @@
+piedisplay (6) blueberry-pie-os; urgency=medium
+
+  * Add pie-gpuctl gpu clock and pie-gpuctl display mode. Root can set the
+    GPU clock to a rate the GPU driver offers and choose the display mode
+    of each output. Users can read display modes after the display starts.
+    pie-gpud syncs the values to /etc/pie/gpud-settings.conf. It keeps the
+    live clock when saving a new setting fails. It accepts modes from a
+    truncated output list. A saved mode applies at the next login session
+    when none is running.
+  * Add the GPU service operations GET_CLOCK and SET_CLOCK, the display
+    service operations MODE_GET and MODE_SET, and the driver hooks
+    clock_get and clock_set.
+  * Promise output timeline points with IOSurfaceTimelinePIEReserve. A
+    promise from another process can no longer land between the order
+    check and the promise. While pieosurface 3 is loaded, refuse output
+    points with NOTSUP and log that a reboot loads pieosurface 4.
+  * Publish the finished jobs of a closing GPU session before failing the
+    output points of its other jobs.
+  * Fail the release point of every discarded display commit.
+  * Depend on pieosurface 4 and pieosurfaceframework 4.
+  * Break libweston-16-0 before 16.0.1+ds2-3, which handles failed release
+    points.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 07:47:00 +0000
+
 piedisplay (5) blueberry-pie-os; urgency=medium
 
   * Fail the output points of a GPU job when one of its input points

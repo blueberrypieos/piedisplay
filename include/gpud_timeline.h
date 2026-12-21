@@ -8,6 +8,7 @@
 #define GPUD_TIMELINE_DISPLAY_RESERVE 16U
 #define GPUD_TIMELINE_GPU_MAX_REFS (GPUD_TIMELINE_MAX_REFS-GPUD_TIMELINE_DISPLAY_RESERVE)
 #define GPUD_TIMELINE_RETRY_ROUNDS 10U
+#define GPUD_TIMELINE_RESERVE_ATTEMPTS 8U
 
 int gpud_timelines_create(const struct gpud_timeline_point *inputs,unsigned int in_count,
     const struct gpud_timeline_point *outputs,unsigned int out_count,void **result);

@@ -81,7 +81,7 @@ $(BUILD)/driver-layout.o: tests/driver-layout.c include/pie/gpud_driver.h includ
 	@mkdir -p $(BUILD)
 	$(CC) $(COMMON) $(GPUD_FLAGS) -c $< -o $@
 
-$(OBJ)/tools/pie-gpuctl.o: tools/pie-gpuctl.c client/display_ipc.h include/pie/gpud_client_death.h include/pie/gpud_display.h Makefile
+$(OBJ)/tools/pie-gpuctl.o: tools/pie-gpuctl.c client/display_ipc.h include/pie/gpud_client_death.h include/pie/gpud_display.h include/pie/gpud_gpu.h include/gpud_settings.h Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(COMMON) $(GPUD_FLAGS) -MMD -MP -c $< -o $@
 

@@ -156,6 +156,7 @@ const char *gpud_driver_check(const struct gpud_driver *d)
     if ((d->roles & GPUD_DRIVER_ROLE_GPU) && !d->gpu) return "GPU role without a GPU backend";
     if (d->gpu && !gpu_valid(d->gpu)) return "incomplete GPU backend";
     if ((d->console_status || d->console_check) && !(d->console_status && d->console_check)) return "incomplete console hooks";
+    if (!d->clock_get != !d->clock_set) return "GPU clock needs clock_get and clock_set";
     if (d->size >= offsetof(struct gpud_driver, group) + sizeof(d->group) && d->group && !d->group[0])
         return "driver group has no name";
     if (d->gpu && (d->size < offsetof(struct gpud_driver, minor) + sizeof(d->minor) || d->minor < GPUD_DRIVER_GPU_MINOR))
@@ -239,6 +240,8 @@ static const char *open_bundle(struct candidate *c, void **result, const void **
         LATER(command_check);
         LATER(group);
         LATER(minor);
+        LATER(clock_get);
+        LATER(clock_set);
 #undef LATER
         problem = gpud_driver_check(&c->table);
     }
@@ -878,6 +881,26 @@ int gpud_gpu_wait_ready(void *wait) { return gpu_result(GPU(wait_ready(wait))); 
 void gpud_gpu_wait_end(void *wait) { GPU_VOID(wait_end(wait)); }
 int gpud_gpu_state_set(unsigned int state, int error) { return gpu_result(GPU(state_set(state, error))); }
 int gpud_gpu_device_error(void) { return gpu_result(GPU(device_error())); }
+static const struct candidate *clock_owner(void)
+{
+    const struct candidate *c = gpu_owner();
+    return c && c->table.clock_get && c->table.clock_set ? c : NULL;
+}
+int gpud_gpu_clock_get(struct gpud_driver_clock *clock)
+{
+    memset(clock, 0, sizeof(*clock));
+    const struct candidate *c = clock_owner();
+    if (!c) return -ENOTSUP;
+    int error = gpu_result(GPUD_AS(c, c->table.clock_get(clock)));
+    if (!error && (clock->count > GPUD_DRIVER_CLOCK_PRESETS || !clock->count)) error = -EIO;
+    for (unsigned int i = 1; !error && i < clock->count; i++) if (clock->presets[i] <= clock->presets[i - 1]) error = -EIO;
+    return error;
+}
+int gpud_gpu_clock_set(unsigned long long rate_hz)
+{
+    const struct candidate *c = clock_owner();
+    return c ? gpu_result(GPUD_AS(c, c->table.clock_set(rate_hz))) : -ENOTSUP;
+}
 static int suspend_quiesce(unsigned long long deadline) { return gpu_result(GPU(suspend(deadline))); }
 static int suspend_resume(unsigned int flags)
 {

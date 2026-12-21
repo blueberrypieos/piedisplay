@@ -47,8 +47,8 @@
  * Root and members of the video group may open one session per complete
  * audit-token identity. The audit token supplies the effective UID and GID.
  * Group lookup by name also checks supplementary membership. A missing group
- * admits only root. Other users receive ACCESS, 13, for every valid RPC, including
- * Hello and Stats. Admitted clients must be trusted: GPU page tables are shared
+ * admits only root. Other users receive ACCESS, 13, for every valid RPC except
+ * GetClock, including Hello and Stats. Admitted clients must be trusted: GPU page tables are shared
  * and command lists and shaders can access other sessions' GPU memory.
  * The event port identifies that session. Death closes it after retirement.
  * The service also watches the calling process, matched by its audit token,
@@ -73,7 +73,8 @@
  * Inputs must already be reached or pending. A job waits for its inputs
  * without a time limit. A stuck input holds back the job's outputs and later
  * points on those timelines until it is reached or the job's session ends.
- * Outputs extend a timeline's pending value strictly. Completion, failure and cancellation all resolve
+ * Outputs extend a timeline's pending value strictly. Outputs need
+ * pieosurface 4. With an older kernel extension they return NOTSUP. Completion, failure and cancellation all resolve
  * outputs. COMPLETE reports the job result; a reached point alone promises
  * retirement, not valid rendered content. Output points on one timeline
  * resolve in submission order across sessions. Untracked pending external
@@ -98,6 +99,23 @@ enum gpud_gpu_opcode {
     GPUD_GPU_QUERY_CREATE, GPUD_GPU_QUERY_DESTROY,
     GPUD_GPU_GET_BACKEND, GPUD_GPU_PANFROST_GET_PARAM, GPUD_GPU_PANFROST_SUBMIT,
     GPUD_GPU_PANFROST_CREATE_HEAP, GPUD_GPU_GET_MEMORY_LIMITS,
+    GPUD_GPU_GET_CLOCK, GPUD_GPU_SET_CLOCK,
+};
+/* GET_CLOCK and SET_CLOCK use session zero and no ports. Any local user may
+ * send GET_CLOCK. It returns the current rate, the range, the saved rate in
+ * saved_hz, zero for auto, and preset_count presets in ascending order.
+ * Only effective UID 0 may send SET_CLOCK, others receive PERM. SET_CLOCK
+ * carries a preset or zero for auto in saved_hz, and zero in every other
+ * field. Auto keeps the driver's default rate. The service saves the value
+ * and applies it again when it starts. INVALID means the rate is not a
+ * preset, NOTSUP that the GPU driver has no clock control, BUSY that a
+ * session has unfinished jobs and IO that the setting was not saved.
+ */
+#define GPUD_GPU_MAX_CLOCK_PRESETS 32U
+struct gpud_gpu_clock {
+    uint64_t rate_hz, minimum_hz, maximum_hz, saved_hz;
+    uint32_t preset_count, flags;
+    uint64_t presets[GPUD_GPU_MAX_CLOCK_PRESETS];
 };
 /* Opcodes GPUD_GPU_DRIVER_FIRST to GPUD_GPU_DRIVER_LAST belong to the GPU
  * driver that GET_BACKEND names. pie-gpud checks the session, the ports, the
@@ -244,6 +262,7 @@ union gpud_gpu_args {
     struct gpud_gpu_perfmon_get_values perfmon_values;
     struct gpud_gpu_perfmon_get_counter perfmon_counter;
     struct gpud_gpu_perfmon_set_global perfmon_global;
+    struct gpud_gpu_clock clock;
     uint64_t values[32];
     uint8_t bytes[384];
 };

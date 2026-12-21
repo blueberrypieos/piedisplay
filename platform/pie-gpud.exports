@@ -10,6 +10,7 @@ _gpud_gpu_account_reserve
 _gpud_gpu_account_retain
 _gpud_gpu_account_unreserve
 _gpud_gpu_alloc
+_gpud_gpu_clock_rejected
 _gpud_gpu_memory_cpu_begin
 _gpud_gpu_memory_cpu_end
 _gpud_gpu_memory_cpu_map

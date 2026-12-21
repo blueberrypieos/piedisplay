@@ -18,6 +18,7 @@
 #include "gpud_bootfb.h"
 #include "gpud_timeline.h"
 #include "gpud_display_schedule.h"
+#include "gpud_settings.h"
 static mach_port_t service_port, port_set, owner_port, session_port;
 static audit_token_t owner_audit;
 static uint32_t authorized_pid,authorized_pidversion;
@@ -75,7 +76,7 @@ static unsigned int validate(const struct gpud_display_request *r)
         !(r->header.msgh_bits&MACH_MSGH_BITS_COMPLEX) || r->body.msgh_descriptor_count!=GPUD_DISPLAY_PORTS ||
         MACH_MSGH_BITS_REMOTE(r->header.msgh_bits)!=MACH_MSG_TYPE_PORT_SEND_ONCE) return GPUD_DISPLAY_EINVAL;
     if (r->version!=GPUD_DISPLAY_VERSION) return GPUD_DISPLAY_EVERSION;
-    if (r->reserved || r->opcode<GPUD_DISPLAY_HELLO || r->opcode>GPUD_DISPLAY_AUTHORIZE) return GPUD_DISPLAY_EINVAL;
+    if (r->reserved || r->opcode<GPUD_DISPLAY_HELLO || r->opcode>GPUD_DISPLAY_MODE_SET) return GPUD_DISPLAY_EINVAL;
     unsigned int mask=r->opcode==GPUD_DISPLAY_ATOMIC?GPUD_DISPLAY_TEST_ONLY|GPUD_DISPLAY_ALLOW_MODESET:
         r->opcode==GPUD_DISPLAY_ACQUIRE?GPUD_DISPLAY_ALLOW_UNRECOVERED:0;
     if (r->flags&~mask) return GPUD_DISPLAY_EINVAL;
@@ -90,6 +91,18 @@ static unsigned int validate(const struct gpud_display_request *r)
     case GPUD_DISPLAY_BUFFER_RELEASE: used=sizeof(r->data.buffer); break;
     case GPUD_DISPLAY_HUD_SET:
         used=sizeof(r->data.hud); if (r->data.hud.enabled>1) return GPUD_DISPLAY_EINVAL; break;
+    case GPUD_DISPLAY_MODE_GET:
+        used=sizeof(r->data.mode);
+        if (r->generation || r->data.mode.reserved || !zero_bytes(r->data.mode.output,sizeof(r->data.mode.output)) ||
+            !zero_bytes(&r->data.mode.mode,sizeof(r->data.mode.mode))) return GPUD_DISPLAY_EINVAL;
+        break;
+    case GPUD_DISPLAY_MODE_SET:
+        used=sizeof(r->data.mode);
+        if (r->generation || r->data.mode.index || r->data.mode.reserved ||
+            !gpud_settings_name_valid(r->data.mode.output,sizeof(r->data.mode.output)) ||
+            !zero_bytes(r->data.mode.output+strlen(r->data.mode.output),sizeof(r->data.mode.output)-strlen(r->data.mode.output)) ||
+            !gpud_settings_mode_valid(&r->data.mode.mode)) return GPUD_DISPLAY_EINVAL;
+        break;
     case GPUD_DISPLAY_AUTHORIZE:
         used=sizeof(r->data.authorize);
         if (r->generation || r->data.authorize.pid<0) return GPUD_DISPLAY_EINVAL;
@@ -227,7 +240,7 @@ static void incoming_request(void *context,void *message,const void *identity)
     union { struct gpud_display_reply base; struct gpud_display_resources_reply resources;
         struct gpud_display_output_reply output; struct gpud_display_stats_reply stats;
         struct gpud_display_hud_reply hud; struct gpud_display_buffer_reply buffer;
-        struct gpud_display_vblank_reply vblank; } reply={0};
+        struct gpud_display_vblank_reply vblank; struct gpud_display_setting_reply setting; } reply={0};
     struct gpud_display_reply *b=&reply.base;
     *b=(struct gpud_display_reply){.version=1,.capabilities=gpud_display_capabilities(),
         .recovery=gpud_display_recovery_ready()?GPUD_DISPLAY_RECOVERY_CONSOLE:GPUD_DISPLAY_RECOVERY_NONE,
@@ -237,8 +250,10 @@ static void incoming_request(void *context,void *message,const void *identity)
     uint64_t acquired_session=0;
     size_t size=sizeof(*b);
     if (r->header.msgh_size==sizeof(*r)) { b->opcode=r->opcode; b->request_id=r->request_id; }
-    b->result=gpud_video_authorized(audit)?validate(r):GPUD_DISPLAY_EACCES;
+    int open_read=audit && r->header.msgh_size==sizeof(*r) && (r->opcode==GPUD_DISPLAY_MODE_GET || r->opcode==GPUD_DISPLAY_MODE_SET);
+    b->result=open_read || gpud_video_authorized(audit)?validate(r):GPUD_DISPLAY_EACCES;
     if (b->result) goto respond;
+    if (r->opcode==GPUD_DISPLAY_MODE_SET && audit->val[1]) { b->result=GPUD_DISPLAY_EPERM; goto respond; }
     int is_owner=owner(r,audit),admin=audit && !audit->val[1],error=0;
     int needs_owner=r->opcode==GPUD_DISPLAY_RELEASE || r->opcode==GPUD_DISPLAY_BUFFER_IMPORT ||
         r->opcode==GPUD_DISPLAY_BUFFER_RELEASE || r->opcode==GPUD_DISPLAY_ATOMIC || r->opcode==GPUD_DISPLAY_VBLANK_ARM;
@@ -247,8 +262,11 @@ static void incoming_request(void *context,void *message,const void *identity)
         (r->opcode==GPUD_DISPLAY_AUTHORIZE && !admin)) {
         b->result=GPUD_DISPLAY_EACCES; goto respond;
     }
-    if (r->opcode==GPUD_DISPLAY_HELLO || r->opcode==GPUD_DISPLAY_GET_RESOURCES || r->opcode==GPUD_DISPLAY_GET_OUTPUT) {
-        error=failed?failed:recovering?-EBUSY:gpud_display_prepare();
+    if (r->opcode==GPUD_DISPLAY_HELLO || r->opcode==GPUD_DISPLAY_GET_RESOURCES || r->opcode==GPUD_DISPLAY_GET_OUTPUT ||
+        r->opcode==GPUD_DISPLAY_MODE_GET || (r->opcode==GPUD_DISPLAY_MODE_SET && r->data.mode.mode.width)) {
+        if (r->opcode==GPUD_DISPLAY_MODE_GET && !gpud_video_authorized(audit))
+            error=recovering?-EBUSY:failed || !gpud_display_prepared()?-ENODEV:0;
+        else error=failed?failed:recovering?-EBUSY:gpud_display_prepare();
         if (error) { b->result=wire_error(error); goto respond; }
     }
     b->generation=gpud_display_generation();
@@ -314,6 +332,12 @@ static void incoming_request(void *context,void *message,const void *identity)
             if (i>=count) break;
             if (reply.output.output.id==r->data.output.id) { error=rc; break; }
         }
+        if (!error) {
+            struct gpud_settings settings;
+            gpud_settings_get(&settings);
+            gpud_settings_output_apply(&reply.output.output,&settings,
+                session_port?-1:gpud_settings_changed(reply.output.output.name));
+        }
         if (!error || error==-ENOSPC) size=sizeof(reply.output);
         break;
     }
@@ -340,6 +364,45 @@ static void incoming_request(void *context,void *message,const void *identity)
         break;
     }
     case GPUD_DISPLAY_GET_STATS: gpud_display_statistics(&reply.stats.stats); size=sizeof(reply.stats); break;
+    case GPUD_DISPLAY_MODE_GET: {
+        struct gpud_display_output *o=&reply.setting.output;
+        unsigned int index=r->data.mode.index,count=0; unsigned long long generation;
+        int rc=index<GPUD_DISPLAY_MAX_OUTPUTS?gpud_display_outputs(index,o,&count,&generation):0;
+        if (index>=count || (rc && rc!=-ENOSPC)) {
+            memset(o,0,sizeof(*o)); error=index>=count?-ENOENT:rc; break;
+        }
+        if (o->mode_count>GPUD_DISPLAY_MAX_MODES) o->mode_count=GPUD_DISPLAY_MAX_MODES;
+        memset(o->edid,0,sizeof(o->edid)); o->edid_length=0;
+        struct gpud_settings settings;
+        gpud_settings_get(&settings);
+        gpud_settings_output_apply(o,&settings,-1);
+        const struct gpud_display_mode_setting *saved=gpud_settings_output_mode(&settings,o->name);
+        if (saved) reply.setting.saved=*saved;
+        reply.setting.index=index; reply.setting.count=count; size=sizeof(reply.setting); break;
+    }
+    case GPUD_DISPLAY_MODE_SET: {
+        const struct gpud_display_mode_request *m=&r->data.mode;
+        struct gpud_display_output *o=&reply.setting.output;
+        unsigned int count=0; unsigned long long generation;
+        int connected=0;
+        error=m->mode.width?-EINVAL:0;
+        for (unsigned int i=0;i<GPUD_DISPLAY_MAX_OUTPUTS;i++) {
+            int rc=gpud_display_outputs(i,o,&count,&generation);
+            if (i>=count || (rc && rc!=-ENOSPC)) break;
+            if (o->connection==1 && !strncmp(o->name,m->output,sizeof(o->name))) {
+                connected=1;
+                if (!m->mode.width || gpud_settings_mode_index(o,&m->mode)>=0) error=0;
+                break;
+            }
+        }
+        memset(o,0,sizeof(*o));
+        if (!error && gpud_settings_set_display_mode(m->output,&m->mode)) error=-EIO;
+        if (!error && connected) gpud_settings_note_change(m->output);
+        char text[48];
+        gpud_settings_mode_format(&m->mode,text,sizeof(text));
+        fprintf(stderr,"pie-gpud: display mode output=%s request=%s pid=%u result=%d\n",m->output,text,audit->val[5],error);
+        break;
+    }
     case GPUD_DISPLAY_HUD_SET: case GPUD_DISPLAY_HUD_GET:
         error=gpud_hud_control(r->opcode==GPUD_DISPLAY_HUD_GET?GPUD_DISPLAY_HUD_QUERY:r->data.hud.enabled,&reply.hud.enabled,&reply.hud.visible);
         if (!error) size=sizeof(reply.hud);

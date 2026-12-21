@@ -202,28 +202,37 @@ void gpud_timelines_cancel_session(unsigned long long session,int error)
         if (set->session==session && !set->failed) set->failed=error<0?error:-ECANCELED;
     pthread_mutex_unlock(&lock);
 }
-static int output_order(const struct promised_point *point)
+static int reservation;
+static int reserve_error(kern_return_t error)
+{
+    if (error!=kIOReturnUnsupported) return error==kIOReturnNoResources?-ENOSPC:error==kIOReturnNoMemory?-ENOMEM:-EIO;
+    if (reservation>=0)
+        fprintf(stderr,"pie-gpud: the loaded IOSurface kernel extension lacks timeline reservation; "
+            "output points are refused until a reboot loads pieosurface 4\n");
+    reservation=-1;
+    return -ENOTSUP;
+}
+static int output_order(const struct promised_point *point,int reserve)
 {
     IOSurfaceTimelineRef timeline=point->timeline;
     unsigned long long ours=0;
     for (const struct promised_point *p=promises;p;p=p->next)
         if (p->identity==point->identity && p->value>ours) ours=p->value;
-    for (unsigned int attempt=0;attempt<4;attempt++) {
-        unsigned long long top=IOSurfaceTimelineGetPendingValue(timeline),reached=IOSurfaceTimelineGetReachedValue(timeline);
-        if (reached>top) top=reached;
+    if (reservation<0) return -ENOTSUP;
+    for (unsigned int attempt=0;attempt<GPUD_TIMELINE_RESERVE_ATTEMPTS;attempt++) {
+        uint64_t reached=0,pending=0;
+        kern_return_t error=IOSurfaceTimelinePIEGetValues(timeline,&reached,&pending,NULL);
+        if (error) return error==kIOReturnUnsupported?reserve_error(error):-EAGAIN;
+        unsigned long long top=pending>reached?pending:reached;
         if (ours>top) top=ours;
         if (point->value<=top) return -EINVAL;
-        kern_return_t error=IOSurfaceTimelineWait(timeline,point->value,kIOSurfaceTimelineWaitPending,0);
-        if (error!=kIOReturnTimeout) return error && error!=kIOReturnAborted?-EAGAIN:-EINVAL;
-        if (top>reached && top!=ours) {
-            error=IOSurfaceTimelineWait(timeline,top,0,0);
-            if (error==kIOReturnTimeout) return -EBUSY;
-            if (error && error!=kIOReturnAborted) return -EAGAIN;
-        }
-        error=IOSurfaceTimelineWait(timeline,top+1,kIOSurfaceTimelineWaitPending,0);
-        if (error==kIOReturnTimeout) return 0;
-        if (error && error!=kIOReturnAborted) return -EAGAIN;
-        if (IOSurfaceTimelineGetReachedValue(timeline)<=top) return -EBUSY;
+        if (pending>reached && pending!=ours) return -EBUSY;
+        if (!reserve && reservation) return 0;
+        error=reserve?IOSurfaceTimelinePIEReserve(timeline,pending,reached,point->value):
+            IOSurfaceTimelinePIEReserve(timeline,~0ULL,~0ULL,~0ULL);
+        if (!error || error==kIOReturnBusy) reservation=1;
+        if (!reserve && error==kIOReturnBusy) return 0;
+        if (error!=kIOReturnBusy) return error?reserve_error(error):0;
     }
     return -EAGAIN;
 }
@@ -272,17 +281,15 @@ static int create(unsigned long long session,const struct gpud_timeline_point *i
         point->value=outputs[i].value;
         for (unsigned int j=0;j<i;j++)
             if (set->outputs[j]->identity==point->identity) error=-EINVAL;
-        if (!error && (test_only || out_count>1)) error=output_order(point);
+        if (!error && (test_only || out_count>1)) error=output_order(point,0);
     }
     for (unsigned int i=0;!test_only && i<out_count && !error;i++) {
         struct promised_point *point=set->outputs[i];
         struct promised_point **tail=&promises;
         while (*tail) tail=&(*tail)->next;
-        error=output_order(point);
+        error=output_order(point,1);
         if (error) break;
         *tail=point; point->linked=1;
-        kern_return_t promised=IOSurfaceTimelineAddPending(point->timeline,point->value);
-        if (promised) error=promised==kIOReturnUnsupported?-EOPNOTSUPP:-EIO;
     }
     if (error || test_only) {
         if (error) set->failed=-ECANCELED;
@@ -336,11 +343,11 @@ void gpud_timelines_discard(void *acquire,void *release,int error)
 {
     struct timeline_set *output=release;
     pthread_mutex_lock(&lock);
-    if (acquire) {
-        if (ready_locked(acquire)<0 && output) output->failed=error<0?error:-ECANCELED;
-        finish_locked(acquire);
+    if (acquire) finish_locked(acquire);
+    if (output) {
+        if (!output->failed) output->failed=error<0?error:-ECANCELED;
+        finish_locked(output);
     }
-    if (output) finish_locked(output);
     pthread_mutex_unlock(&lock);
 }
 

@@ -272,6 +272,12 @@ void gpud_gpu_retire(unsigned int flags, unsigned int limit);
 void gpud_gpu_memory_status(struct gpud_gpu_memory_status *status);
 int gpud_gpu_requests_pending(void);
 
+/* GPU clock. gpud_gpu_clock_rejected reports that the GPU driver rejected the
+ * requested rate when it resumed the GPU, and the rate it kept. pie-gpud then
+ * restores the saved setting to the kept rate.
+ */
+void gpud_gpu_clock_rejected(unsigned long long requested, unsigned long long accepted, int error);
+
 /* Fences. gpud_timelines_create_gpu makes a set of input and output timeline
  * points for a GPU session. With no points it stores NULL.
  * gpud_timelines_ready returns 1 once the inputs have signalled, 0 while one

@@ -168,6 +168,7 @@ static int backend_error(void)
     if (error) return error;
     return backend && !native_active && backend!=&gpud_copy_display_ops?-ENODEV:0;
 }
+int gpud_display_prepared(void) { return backend && !backend_error(); }
 void gpud_display_owned(void) { if (backend && !backend_error() && backend->owned) GPUD_AS_VOID(display_owner(), backend->owned()); }
 int gpud_display_outputs(unsigned int index, struct gpud_display_output *out, unsigned int *count, unsigned long long *gen)
 {

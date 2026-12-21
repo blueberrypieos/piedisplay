@@ -48,6 +48,36 @@ Clients can include `<pie/gpud_display.h>` from piedisplay-dev and call
 service and returns zero on success, a positive display result on
 refusal or a negative errno on a local error.
 
+## GPU clock and display mode
+
+    pie-gpuctl gpu clock [auto|MHZ]
+    pie-gpuctl display mode [OUTPUT] [WxH@HZ|auto]
+
+Without a value each command prints the saved value, the current rate or
+mode and the choices. Any user can read them. Only root can set a value.
+pie-gpud checks the caller and returns `EPERM` to others.
+
+The GPU clock choices are the rates the GPU driver offers at the current
+voltage. `auto` keeps the driver's default rate. pie-gpud changes the rate
+when no GPU session has unfinished jobs. pie-gpuctl retries for five
+seconds while the GPU is busy.
+
+Each output has its own display mode. OUTPUT is the output name, such as
+`HDMI-A-1`. It may be left out when one output is connected. The mode must
+be offered by that output. pie-gpud then marks it as the preferred mode of
+the output, and the next display owner starts in that mode. pie-gpuctl
+restarts the login session when the running session uses another mode.
+Its applications close. The mode list and the saved modes come from the
+display service operation `MODE_GET`, which any user may send. It returns
+no EDID.
+
+pie-gpud keeps the values in `/etc/pie/gpud-settings.conf` and reads it at
+start. `auto` removes a value. pie-gpud ignores the file unless it is a
+regular file owned by root and not writable by group or others.
+
+    gpu-clock = 500000000
+    display-mode HDMI-A-1 = 1280x720@60
+
 ## Drivers
 
 pie-gpud loads display and GPU drivers from

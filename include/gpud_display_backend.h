@@ -16,6 +16,7 @@ void gpud_display_disable_native(void);
 int gpud_display_start(void);
 int gpud_display_stop(void);
 int gpud_display_prepare(void);
+int gpud_display_prepared(void);
 int gpud_display_acquire(void);
 void gpud_display_owned(void);
 unsigned long long gpud_display_capabilities(void);

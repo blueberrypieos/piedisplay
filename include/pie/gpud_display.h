@@ -67,7 +67,8 @@ enum gpud_display_opcode {
     GPUD_DISPLAY_GET_RESOURCES, GPUD_DISPLAY_GET_OUTPUT,
     GPUD_DISPLAY_BUFFER_IMPORT, GPUD_DISPLAY_BUFFER_RELEASE, GPUD_DISPLAY_ATOMIC,
     GPUD_DISPLAY_VBLANK_ARM, GPUD_DISPLAY_GET_VBLANK, GPUD_DISPLAY_GET_STATS,
-    GPUD_DISPLAY_HUD_SET, GPUD_DISPLAY_HUD_GET, GPUD_DISPLAY_AUTHORIZE
+    GPUD_DISPLAY_HUD_SET, GPUD_DISPLAY_HUD_GET, GPUD_DISPLAY_AUTHORIZE,
+    GPUD_DISPLAY_MODE_GET, GPUD_DISPLAY_MODE_SET
 };
 enum gpud_display_plane_type {
     GPUD_DISPLAY_PLANE_PRIMARY=1, GPUD_DISPLAY_PLANE_OVERLAY, GPUD_DISPLAY_PLANE_HUD
@@ -153,6 +154,15 @@ struct gpud_display_atomic {
     uint64_t cookie, target_sequence, release_value;
     struct gpud_display_atomic_plane planes[GPUD_DISPLAY_MAX_PLANES];
 };
+/* A mode setting names a mode by width, height and vrefresh. flags holds
+ * GPUD_DISPLAY_SETTING_INTERLACE for an interlaced mode. All zero means auto.
+ * A mode request names an output by its NUL-terminated output name, made of
+ * letters, digits, '.', '_' and '-', or by index in the service's output
+ * order.
+ */
+#define GPUD_DISPLAY_SETTING_INTERLACE 16U
+struct gpud_display_mode_setting { uint32_t width, height, refresh, flags; };
+struct gpud_display_mode_request { char output[32]; uint32_t index, reserved; struct gpud_display_mode_setting mode; };
 struct gpud_display_stats {
     uint64_t presented, missed_sequences, latch_latency_ns, max_latch_latency_ns;
     uint64_t hud_swaps, hud_failures, hud_deferrals, discarded, buffer_bytes;
@@ -226,8 +236,9 @@ struct gpud_display_stats {
  * once a later commit has replaced this one on its output and the replaced
  * scene has retired, even when the later commit shows some of the same
  * buffers. Copy also completes it only when a later commit is presented, or
- * at RELEASE or death, not when its own copy finishes. A discarded unsubmitted commit completes it at once. A discard after submission gives
- * no retirement guarantee when recovery fails. Reached release points establish
+ * at RELEASE or death, not when its own copy finishes. Every discard fails it. A discarded unsubmitted commit fails it at once. A discard after submission gives
+ * no retirement guarantee when recovery fails. A release point needs
+ * pieosurface 4. With an older kernel extension ATOMIC returns ENOTSUP. Reached release points establish
  * retirement. They do not establish valid GPU content. Only one client commit
  * may be waiting or submitted per output. A second gets EBUSY. The server queues nothing behind it.
  * ATOMIC also returns EBUSY when an acquire point is not yet pending, when
@@ -285,6 +296,23 @@ struct gpud_display_stats {
  * HUD_SET carries enabled 0 or 1. The reserved plane stays enabled with
  * transparent content when hidden. HUD content never occupies a client
  * commit slot. No operation implicitly acquires a session.
+ *
+ * MODE_GET and MODE_SET use the bootstrap service with generation zero.
+ * They carry data.mode. Any local user may send MODE_GET with
+ * data.mode.index and every other field zero. It returns a
+ * gpud_display_setting_reply with the output at that index, the output
+ * count and the saved setting of that output, all zero for auto. The output
+ * holds no EDID. ENOENT means index is not below the output count. Only
+ * effective UID 0 may send MODE_SET, others receive EPERM. It carries
+ * data.mode.output and data.mode.mode with index zero. A mode other than
+ * auto must be listed by that connected output, else EINVAL. The service
+ * keeps one setting per output name across restarts. EIO means it was not
+ * saved. On an output that lists its saved mode, GET_OUTPUT and MODE_GET
+ * mark only that mode GPUD_DISPLAY_MODE_PREFERRED. While no owner holds the
+ * display, GET_OUTPUT reports current_mode zero on an output whose
+ * current_mode is not its preferred mode and which has a saved mode or had
+ * its setting changed since the service started. A running owner keeps its
+ * mode until it commits a new one or a new owner starts.
  */
 struct gpud_display_request {
     mach_msg_header_t header;
@@ -301,6 +329,7 @@ struct gpud_display_request {
         struct { uint32_t output_id, reserved; uint64_t sequence; } vblank;
         struct { uint32_t enabled; } hud;
         struct { int32_t pid; } authorize;
+        struct gpud_display_mode_request mode;
     } data;
 };
 /* All replies are complex with one descriptor, null except on successful
@@ -308,8 +337,9 @@ struct gpud_display_request {
  * the reply. request_id and opcode echo the request. Base replies use this
  * exact size. Successful discovery, BUFFER_IMPORT, GET_VBLANK, HUD and
  * statistics replies and ENOSPC GET_OUTPUT use the corresponding extended
- * shape: gpud_display_buffer_reply for BUFFER_IMPORT and
- * gpud_display_vblank_reply for GET_VBLANK. Errors otherwise use
+ * shape: gpud_display_buffer_reply for BUFFER_IMPORT,
+ * gpud_display_vblank_reply for GET_VBLANK and gpud_display_setting_reply
+ * for MODE_GET. Errors otherwise use
  * the base size. recovery_result is a positive errno from restoration.
  */
 struct gpud_display_reply {
@@ -332,6 +362,12 @@ struct gpud_display_stats_reply { struct gpud_display_reply reply; struct gpud_d
 struct gpud_display_hud_reply { struct gpud_display_reply reply; uint32_t enabled, visible; };
 struct gpud_display_buffer_reply { struct gpud_display_reply reply; uint32_t handle, reserved; uint64_t bytes; };
 struct gpud_display_vblank_reply { struct gpud_display_reply reply; uint64_t sequence, timestamp_ns, refresh_ns; };
+struct gpud_display_setting_reply {
+    struct gpud_display_reply reply;
+    uint32_t index, count;
+    struct gpud_display_mode_setting saved;
+    struct gpud_display_output output;
+};
 struct gpud_display_event {
     mach_msg_header_t header;
     uint32_t version, kind;

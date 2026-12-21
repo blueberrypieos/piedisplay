@@ -15,6 +15,7 @@
 #include "gpud_death.h"
 #include "gpud_driver_host.h"
 #include "gpud_timeline.h"
+#include "gpud_settings.h"
 static int maintenance_error;
 static unsigned long long stable_from;
 static unsigned long long monotonic_ns(void)
@@ -67,6 +68,7 @@ int gpud_run(unsigned int disabled,unsigned long long started_ns)
     maintenance_error=0;
     stable_from=gpud_loop_now();
     unsigned long long run_began=monotonic_ns();
+    gpud_settings_load();
     gpud_phase("daemon.graphics.begin",0,0);
     int error=gpud_graphics_start();
     if (!gpud_gpu_available()) disabled|=GPUD_RUN_NO_GPU;

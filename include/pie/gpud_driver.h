@@ -25,7 +25,8 @@
  * struct gpud_driver only grows at the end within an ABI version. pie-gpud
  * accepts a size of at least GPUD_DRIVER_V1_SIZE, the end of gpu. It copies
  * only the later fields that lie wholly within the size, and treats the rest
- * as NULL. command_check, group and minor are such fields. Every other struct in
+ * as NULL. command_check, group, minor, clock_get and clock_set are such
+ * fields. Every other struct in
  * this header and in pie/gpud_platform.h is frozen within an ABI version.
  * Changing one of them, or the meaning or signature of a gpud_platform.h
  * function, needs a new GPUD_DRIVER_ABI_VERSION and a new
@@ -242,6 +243,15 @@
  * returns 0 or a GPUD_GPU_* error. pie-gpud sends any other value, negative
  * values included, as GPUD_GPU_INVALID. With no private_check, those opcodes
  * fail with GPUD_GPU_NOTSUP.
+ *
+ * GPU clock. clock_get and clock_set are both set or both NULL. pie-gpud
+ * calls them for the GPU driver only, on the GPU service thread. clock_get
+ * fills rate_hz, the range, request_hz and count presets in ascending
+ * order, each a rate the GPU can run at its current voltage. clock_set takes
+ * a preset or zero for the driver's default rate, and returns -EINVAL for
+ * any other rate. pie-gpud calls clock_set while no session has unfinished
+ * jobs, and once after initialize with the saved rate. The rate stays in
+ * force across GPU power changes until the next clock_set.
  */
 #ifndef PIE_GPUD_DRIVER_H
 #define PIE_GPUD_DRIVER_H
@@ -323,6 +333,13 @@ struct gpud_driver_display {
     unsigned long long capabilities;
 };
 
+#define GPUD_DRIVER_CLOCK_PRESETS 32U
+struct gpud_driver_clock {
+    unsigned long long rate_hz, minimum_hz, maximum_hz, request_hz;
+    unsigned int count, flags;
+    unsigned long long presets[GPUD_DRIVER_CLOCK_PRESETS];
+};
+
 struct gpud_driver_gpu_info {
     unsigned int target;
     unsigned long long family, capabilities;
@@ -392,6 +409,8 @@ struct gpud_driver {
     int (*command_check)(int argc, char **argv);
     const char *group;
     unsigned int minor;
+    int (*clock_get)(struct gpud_driver_clock *clock);
+    int (*clock_set)(unsigned long long rate_hz);
 };
 #define GPUD_DRIVER_V1_SIZE (offsetof(struct gpud_driver, gpu) + sizeof(void *))
 

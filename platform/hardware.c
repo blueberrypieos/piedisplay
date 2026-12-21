@@ -709,6 +709,7 @@ static int firmware_clock_write(unsigned int selector,unsigned int clock,uint64_
         if (failed) { pthread_mutex_unlock(&power_lock); return failed; }
     }
     int status=gpu?gpu_interrupts_suspend():0;
+    int rate_rejected=0;
     if (!status && gpu) status=gpud_gpu_mappings(0);
     uint64_t input[2]={clock,value},verified=kPIEGfxUnknown;
     uint32_t count=1;
@@ -717,12 +718,20 @@ static int firmware_clock_write(unsigned int selector,unsigned int clock,uint64_
         kern_return_t result=selector==kPIEGfxClockSetState?
             IOConnectCallScalarMethod(client,selector,input,2,&verified,&count):
             IOConnectCallMethod(client,selector,input,2,NULL,0,NULL,NULL,NULL,NULL);
-        if (result || (selector==kPIEGfxClockSetState && (count!=1 || verified!=value))) status=-EIO;
+        if (result || (selector==kPIEGfxClockSetState && (count!=1 || verified!=value))) {
+            status=-EIO;
+            rate_rejected=selector==kPIEGfxClockSet && result;
+        }
     }
     if (gpu) {
         int on=selector==kPIEGfxClockSet || value==kPIEGfxOn;
-        if (!status && on) status=gpud_gpu_mappings(1);
-        int restored=gpu_interrupts_resume(!status && on);
+        if ((!status || rate_rejected) && on) {
+            int mapped=gpud_gpu_mappings(1);
+            if (mapped && rate_rejected) { gpud_platform_io_fail(mapped); rate_rejected=0; }
+            if (!status) status=mapped;
+        }
+        int restored=gpu_interrupts_resume((!status || rate_rejected) && on);
+        if (restored && rate_rejected) gpud_platform_io_fail(restored);
         if (!status) status=restored;
         pthread_mutex_unlock(&power_lock);
     }

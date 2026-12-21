@@ -13,7 +13,7 @@ struct display_client { mach_port_t service, session, events; uint64_t request, 
 union display_reply { struct gpud_display_reply base; struct gpud_display_output_reply output;
     struct gpud_display_resources_reply resources; struct gpud_display_buffer_reply buffer;
     struct gpud_display_hud_reply hud; struct gpud_display_stats_reply stats;
-    struct gpud_display_vblank_reply vblank; };
+    struct gpud_display_vblank_reply vblank; struct gpud_display_setting_reply setting; };
 static inline void display_request(struct gpud_display_request *r,unsigned int opcode)
 {
     gpud_display_request_init(r,opcode);
@@ -28,6 +28,7 @@ static inline size_t display_reply_size(unsigned int opcode,unsigned int result)
     case GPUD_DISPLAY_GET_STATS: return sizeof(struct gpud_display_stats_reply);
     case GPUD_DISPLAY_GET_VBLANK: return sizeof(struct gpud_display_vblank_reply);
     case GPUD_DISPLAY_HUD_SET: case GPUD_DISPLAY_HUD_GET: return sizeof(struct gpud_display_hud_reply);
+    case GPUD_DISPLAY_MODE_GET: return sizeof(struct gpud_display_setting_reply);
     default: return sizeof(struct gpud_display_reply);
     }
 }
