@@ -48,7 +48,7 @@
  * audit-token identity. The audit token supplies the effective UID and GID.
  * Group lookup by name also checks supplementary membership. A missing group
  * admits only root. Other users receive ACCESS, 13, for every valid RPC except
- * GetClock, including Hello and Stats. Admitted clients must be trusted: GPU page tables are shared
+ * GetClock and GetMemory, including Hello and Stats. Admitted clients must be trusted: GPU page tables are shared
  * and command lists and shaders can access other sessions' GPU memory.
  * The event port identifies that session. Death closes it after retirement.
  * The service also watches the calling process, matched by its audit token,
@@ -100,6 +100,7 @@ enum gpud_gpu_opcode {
     GPUD_GPU_GET_BACKEND, GPUD_GPU_PANFROST_GET_PARAM, GPUD_GPU_PANFROST_SUBMIT,
     GPUD_GPU_PANFROST_CREATE_HEAP, GPUD_GPU_GET_MEMORY_LIMITS,
     GPUD_GPU_GET_CLOCK, GPUD_GPU_SET_CLOCK,
+    GPUD_GPU_GET_MEMORY, GPUD_GPU_SET_MEMORY,
 };
 /* GET_CLOCK and SET_CLOCK use session zero and no ports. Any local user may
  * send GET_CLOCK. It returns the current rate, the range, the saved rate in
@@ -117,6 +118,43 @@ struct gpud_gpu_clock {
     uint32_t preset_count, flags;
     uint64_t presets[GPUD_GPU_MAX_CLOCK_PRESETS];
 };
+/* GET_MEMORY and SET_MEMORY use session zero and no ports. Any local user may
+ * send GET_MEMORY. It returns three limits: the memory all programs share, the
+ * most one program may use and the largest single buffer. saved_bytes is zero
+ * for auto. active_bytes is the value in force. REFUSED means the saved value
+ * is outside the range on this device and the automatic value is used.
+ * used_bytes counts all programs. reserve_bytes is the part of the total that
+ * programs cannot use.
+ * Only effective UID 0 may send SET_MEMORY, others receive PERM. SET_MEMORY
+ * carries the item, and in bytes a multiple of 1 MiB or zero for auto. Every
+ * other field is zero. The service saves the value, applies it and answers
+ * like GET_MEMORY. The new limits apply to the next allocation of every
+ * program. When one or all programs hold more than a lowered limit,
+ * GET_MEMORY_LIMITS reports the memory held as that limit until enough is
+ * released. INVALID means nothing was saved. The reply then repeats the item
+ * and the bytes, with the reason and the limit that was broken. NODEV means
+ * that no GPU is available. IO means the setting was not saved. IO with
+ * reason DRIVER_REFUSED means the driver refused the new total.
+ */
+enum gpud_gpu_memory_item {
+    GPUD_GPU_MEMORY_TOTAL, GPUD_GPU_MEMORY_PROGRAM, GPUD_GPU_MEMORY_BUFFER, GPUD_GPU_MEMORY_ITEMS,
+};
+enum gpud_gpu_memory_reason {
+    GPUD_GPU_MEMORY_ACCEPTED, GPUD_GPU_MEMORY_TOO_SMALL, GPUD_GPU_MEMORY_ABOVE_DEVICE,
+    GPUD_GPU_MEMORY_ABOVE_TOTAL, GPUD_GPU_MEMORY_ABOVE_PROGRAM,
+    GPUD_GPU_MEMORY_BELOW_PROGRAM, GPUD_GPU_MEMORY_BELOW_BUFFER, GPUD_GPU_MEMORY_DRIVER_REFUSED,
+};
+#define GPUD_GPU_MEMORY_VERSION 1U
+#define GPUD_GPU_MEMORY_REFUSED 1U
+struct gpud_gpu_memory_value {
+    uint64_t saved_bytes, active_bytes, minimum_bytes, maximum_bytes, flags;
+};
+struct gpud_gpu_memory_state {
+    uint32_t version, size;
+    uint64_t used_bytes, reserve_bytes;
+    struct gpud_gpu_memory_value values[GPUD_GPU_MEMORY_ITEMS];
+};
+struct gpud_gpu_memory_set { uint32_t item, reason; uint64_t bytes, limit_bytes; };
 /* Opcodes GPUD_GPU_DRIVER_FIRST to GPUD_GPU_DRIVER_LAST belong to the GPU
  * driver that GET_BACKEND names. pie-gpud checks the session, the ports, the
  * message, the blob size and bo_count first. The driver's private_check then
@@ -263,6 +301,8 @@ union gpud_gpu_args {
     struct gpud_gpu_perfmon_get_counter perfmon_counter;
     struct gpud_gpu_perfmon_set_global perfmon_global;
     struct gpud_gpu_clock clock;
+    struct gpud_gpu_memory_state memory;
+    struct gpud_gpu_memory_set memory_set;
     uint64_t values[32];
     uint8_t bytes[384];
 };

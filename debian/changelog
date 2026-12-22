@@ -1,3 +1,18 @@
+piedisplay (7) blueberry-pie-os; urgency=medium
+
+  * Add pie-gpuctl gpu memory. Root can set how much GPU memory all programs
+    share, how much one program may use and the largest buffer. Any user can
+    read the limits and the memory in use. The values are saved in
+    /etc/pie/gpud-settings.conf and apply at once.
+  * Choose the limits from the RAM size. The total is 256 MiB with 1 GB of
+    RAM, 512 MiB with 2 GB, 1 GiB with 4 GB and 2 GiB with 8 GB or more.
+    Buffers can have at least 160 MiB, up from 64 MiB.
+  * Add the GPU service operations GET_MEMORY and SET_MEMORY.
+  * Depend on piegfx 4. Break mesa-vulkan-drivers before 26.3.2+ds1-3.
+    Earlier versions cannot allocate large Vulkan buffers.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 23:30:00 +0000
+
 piedisplay (6) blueberry-pie-os; urgency=medium
 
   * Add pie-gpuctl gpu clock and pie-gpuctl display mode. Root can set the

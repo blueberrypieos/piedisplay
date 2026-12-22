@@ -272,17 +272,17 @@ static void poll_clients(void)
         memset(w,0,sizeof(*w));
     }
 }
-static unsigned long long opcode_count[GPUD_GPU_SET_CLOCK+2],opcode_ns[GPUD_GPU_SET_CLOCK+2];
+static unsigned long long opcode_count[GPUD_GPU_SET_MEMORY+2],opcode_ns[GPUD_GPU_SET_MEMORY+2];
 static int opcode_stats;
 static void opcode_record(unsigned int opcode,unsigned long long ns)
 {
-    unsigned int bucket=opcode>=GPUD_GPU_HELLO && opcode<=GPUD_GPU_SET_CLOCK?opcode:GPUD_GPU_SET_CLOCK+1;
+    unsigned int bucket=opcode>=GPUD_GPU_HELLO && opcode<=GPUD_GPU_SET_MEMORY?opcode:GPUD_GPU_SET_MEMORY+1;
     __atomic_add_fetch(&opcode_count[bucket],1,__ATOMIC_RELAXED);
     __atomic_add_fetch(&opcode_ns[bucket],ns,__ATOMIC_RELAXED);
 }
 static void opcode_report(unsigned long long elapsed)
 {
-    for (unsigned int i=0;i<GPUD_GPU_SET_CLOCK+2;i++) {
+    for (unsigned int i=0;i<GPUD_GPU_SET_MEMORY+2;i++) {
         unsigned long long count=__atomic_exchange_n(&opcode_count[i],0,__ATOMIC_RELAXED);
         unsigned long long ns=__atomic_exchange_n(&opcode_ns[i],0,__ATOMIC_RELAXED);
         if (count) fprintf(stderr,"pie-gpud: opcode=%u requests_hz=%.2f handler_wall_us_each=%.1f\n",i,count*1e9/elapsed,ns/1e3/count);
@@ -328,6 +328,48 @@ void gpud_gpu_clock_rejected(unsigned long long requested,unsigned long long acc
     int saved=gpud_settings_set_gpu_clock(accepted);
     if (saved) fprintf(stderr,"pie-gpud: GPU clock setting rollback result=%d\n",saved);
 }
+static int memory_get(struct gpud_gpu_memory_state *memory)
+{
+    if (hardware_error) return hardware_error;
+    if (!backend_ready) return -ENODEV;
+    gpud_gpu_account_memory(memory);
+    return 0;
+}
+static int memory_update(const struct gpud_gpu_memory_set *set,unsigned long long previous,unsigned int *reason)
+{
+    struct gpud_settings next;
+    gpud_settings_get(&next);
+    unsigned long long saved=next.gpu_memory[set->item];
+    next.gpu_memory[set->item]=set->bytes;
+    unsigned long long total=gpud_gpu_account_planned(next.gpu_memory);
+    if (total<previous) gpud_gpu_account_configure(next.gpu_memory);
+    if (gpud_gpu_limit_set(total)) *reason=GPUD_GPU_MEMORY_DRIVER_REFUSED;
+    else if (!gpud_settings_set_gpu_memory(set->item,set->bytes)) {
+        if (total>=previous) gpud_gpu_account_configure(next.gpu_memory);
+        return 0;
+    }
+    if (gpud_gpu_limit_set(previous)) fprintf(stderr,"pie-gpud: GPU memory rollback to %llu failed\n",previous);
+    if (total<previous) {
+        next.gpu_memory[set->item]=saved;
+        gpud_gpu_account_configure(next.gpu_memory);
+    }
+    return -EIO;
+}
+static int memory_set(const struct gpud_gpu_memory_set *set,unsigned int pid,union gpud_gpu_args *reply)
+{
+    struct gpud_gpu_memory_state memory;
+    int error=memory_get(&memory);
+    if (error) return error;
+    unsigned long long limit=0;
+    unsigned int reason=gpud_gpu_account_check(set->item,set->bytes,&limit);
+    error=reason?-EINVAL:memory_update(set,memory.values[GPUD_GPU_MEMORY_TOTAL].active_bytes,&reason);
+    if (reason)
+        reply->memory_set=(struct gpud_gpu_memory_set){.item=set->item,.reason=reason,.bytes=set->bytes,.limit_bytes=limit};
+    if (!error) gpud_gpu_account_memory(&reply->memory);
+    fprintf(stderr,"pie-gpud: GPU memory request item=%u bytes=%llu pid=%u reason=%u result=%d\n",
+        set->item,(unsigned long long)set->bytes,pid,reason,error);
+    return error;
+}
 static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit)
 {
     struct gpud_gpu_reply reply={.header={.msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE,0),
@@ -343,10 +385,10 @@ static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit
     reply.data.server_version=GPUD_GPU_VERSION;
     reply.data.result=gpud_gpu_validate(request);
     if (!reply.data.result && audit && !zero(audit,sizeof(*audit)) &&
-        request->call.opcode==GPUD_GPU_SET_CLOCK && audit->val[1])
+        (request->call.opcode==GPUD_GPU_SET_CLOCK || request->call.opcode==GPUD_GPU_SET_MEMORY) && audit->val[1])
         reply.data.result=GPUD_GPU_PERM;
     if (!reply.data.result && (!audit || zero(audit,sizeof(*audit)) ||
-        (request->call.opcode!=GPUD_GPU_GET_CLOCK && !gpud_video_authorized(audit))))
+        (request->call.opcode!=GPUD_GPU_GET_CLOCK && request->call.opcode!=GPUD_GPU_GET_MEMORY && !gpud_video_authorized(audit))))
         reply.data.result=GPUD_GPU_ACCESS;
     if (reply.data.result) { respond(&reply); return; }
     if (__atomic_load_n(&fatal,__ATOMIC_ACQUIRE) || __atomic_load_n(&stopping,__ATOMIC_ACQUIRE)) {
@@ -367,6 +409,8 @@ static void dispatch(struct gpud_gpu_request *request,const audit_token_t *audit
     }
     else if (call->opcode==GPUD_GPU_GET_CLOCK) error=clock_get(&reply.data.args.clock);
     else if (call->opcode==GPUD_GPU_SET_CLOCK) error=audit->val[1]?-EPERM:clock_set(call->args.clock.saved_hz,audit->val[5]);
+    else if (call->opcode==GPUD_GPU_GET_MEMORY) error=memory_get(&reply.data.args.memory);
+    else if (call->opcode==GPUD_GPU_SET_MEMORY) error=audit->val[1]?-EPERM:memory_set(&call->args.memory_set,audit->val[5],&reply.data.args);
     else if (call->opcode==GPUD_GPU_STATS) {
         stats(&reply.data.stats);
         if (hardware_error) reply.data.capabilities=GPUD_GPU_CAP_TIMELINES|GPUD_GPU_CAP_MEMORY_LIMITS|

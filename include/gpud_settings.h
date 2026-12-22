@@ -7,10 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 #include "pie/gpud_display.h"
+#include "pie/gpud_gpu.h"
 #ifndef GPUD_SETTINGS_PATH
 #define GPUD_SETTINGS_PATH "/etc/pie/gpud-settings.conf"
 #endif
 #define GPUD_SETTINGS_MAX_HZ 10000000000ULL
+#define GPUD_SETTINGS_MAX_MIB (1ULL << 20)
 #define GPUD_SETTINGS_MAX_REFRESH 1000U
 #define GPUD_SETTINGS_TEXT 1024U
 #define GPUD_SETTINGS_OUTPUTS GPUD_DISPLAY_MAX_OUTPUTS
@@ -21,6 +23,7 @@ struct gpud_settings_output {
 };
 struct gpud_settings {
     unsigned long long gpu_clock_hz;
+    unsigned long long gpu_memory[GPUD_GPU_MEMORY_ITEMS];
     unsigned int output_count;
     struct gpud_settings_output outputs[GPUD_SETTINGS_OUTPUTS];
 };
@@ -35,6 +38,20 @@ static inline const char *gpud_settings_number(const char *text, unsigned long l
     }
     *value = n;
     return text;
+}
+static inline const char *gpud_settings_memory_name(unsigned int item)
+{
+    static const char *const names[GPUD_GPU_MEMORY_ITEMS] = { "total", "program", "buffer" };
+    return names[item];
+}
+static inline int gpud_settings_size(const char *text, unsigned long long *bytes)
+{
+    unsigned long long n;
+    if (!(text = gpud_settings_number(text, GPUD_SETTINGS_MAX_MIB, &n)) || !n || (*text != 'M' && *text != 'G') || text[1]) return -EINVAL;
+    if (*text == 'G') n *= 1024;
+    if (n > GPUD_SETTINGS_MAX_MIB) return -EINVAL;
+    *bytes = n << 20;
+    return 0;
 }
 static inline int gpud_settings_mode_parse(const char *text, struct gpud_display_mode_setting *mode)
 {
@@ -145,15 +162,20 @@ static inline int gpud_settings_line(const char *line, struct gpud_settings *set
 {
     while (*line == ' ' || *line == '\t') line++;
     if (!*line || *line == '\n' || *line == '#') return 0;
-    char name[16], output[GPUD_SETTINGS_NAME + 1], value[48], tail;
-    if (sscanf(line, "%15[a-z-] = %47s %c", name, value, &tail) == 2 && !strcmp(name, "gpu-clock")) {
+    char name[24], output[GPUD_SETTINGS_NAME + 1], value[48], tail;
+    if (sscanf(line, "%23[a-z-] = %47s %c", name, value, &tail) == 2 && !strcmp(name, "gpu-clock")) {
         unsigned long long hz;
         const char *end = gpud_settings_number(value, GPUD_SETTINGS_MAX_HZ, &hz);
         if (!end || *end || !hz) return -EINVAL;
         settings->gpu_clock_hz = hz;
         return 0;
     }
-    if (sscanf(line, "%15[a-z-] %32[A-Za-z0-9._-] = %47s %c", name, output, value, &tail) == 3 && !strcmp(name, "display-mode")) {
+    if (sscanf(line, "%23[a-z-] = %47s %c", name, value, &tail) == 2 && !strncmp(name, "gpu-memory-", 11)) {
+        for (unsigned int i = 0; i < GPUD_GPU_MEMORY_ITEMS; i++)
+            if (!strcmp(name + 11, gpud_settings_memory_name(i))) return gpud_settings_size(value, &settings->gpu_memory[i]);
+        return -EINVAL;
+    }
+    if (sscanf(line, "%23[a-z-] %32[A-Za-z0-9._-] = %47s %c", name, output, value, &tail) == 3 && !strcmp(name, "display-mode")) {
         struct gpud_display_mode_setting mode;
         if (!gpud_settings_name_valid(output, sizeof(output)) || gpud_settings_mode_parse(value, &mode) || !mode.width) return -EINVAL;
         return gpud_settings_output_set(settings, output, &mode);
@@ -168,6 +190,10 @@ static inline int gpud_settings_format(const struct gpud_settings *settings, cha
     text[0] = 0;
     if (settings->gpu_clock_hz)
         length += snprintf(text + length, size - (size_t)length, "gpu-clock = %llu\n", settings->gpu_clock_hz);
+    for (unsigned int i = 0; i < GPUD_GPU_MEMORY_ITEMS && (size_t)length < size; i++)
+        if (settings->gpu_memory[i])
+            length += snprintf(text + length, size - (size_t)length, "gpu-memory-%s = %lluM\n",
+                gpud_settings_memory_name(i), settings->gpu_memory[i] >> 20);
     for (unsigned int i = 0; i < count && (size_t)length < size; i++) {
         if (!settings->outputs[i].mode.width) continue;
         gpud_settings_mode_format(&settings->outputs[i].mode, mode, sizeof(mode));
@@ -180,6 +206,7 @@ static inline int gpud_settings_format(const struct gpud_settings *settings, cha
 int gpud_settings_load(void);
 void gpud_settings_get(struct gpud_settings *settings);
 int gpud_settings_set_gpu_clock(unsigned long long hz);
+int gpud_settings_set_gpu_memory(unsigned int item, unsigned long long bytes);
 int gpud_settings_set_display_mode(const char *output, const struct gpud_display_mode_setting *mode);
 void gpud_settings_note_change(const char *output);
 int gpud_settings_changed(const char *output);

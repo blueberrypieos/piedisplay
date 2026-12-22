@@ -37,7 +37,7 @@ unsigned int gpud_gpu_validate(const struct gpud_gpu_request *request)
         if (request->ports[1].name!=MACH_PORT_NULL || !MACH_PORT_VALID(request->ports[0].name)) return GPUD_GPU_INVALID;
         return 0;
     }
-    if (c->opcode<GPUD_GPU_HELLO || c->opcode>GPUD_GPU_SET_CLOCK) return GPUD_GPU_NOTSUP;
+    if (c->opcode<GPUD_GPU_HELLO || c->opcode>GPUD_GPU_SET_MEMORY) return GPUD_GPU_NOTSUP;
     if (c->flags) return GPUD_GPU_INVALID;
     if (c->bo_count>GPUD_GPU_MAX_BOS || c->blob_size>GPUD_GPU_MAX_BLOB) return GPUD_GPU_BIG;
     int submit=(c->opcode>=GPUD_GPU_SUBMIT_CL && c->opcode<=GPUD_GPU_SUBMIT_CPU) || c->opcode==GPUD_GPU_PANFROST_SUBMIT;
@@ -68,6 +68,11 @@ unsigned int gpud_gpu_validate(const struct gpud_gpu_request *request)
         args=offsetof(struct gpud_gpu_clock,preset_count);
         if (c->args.clock.rate_hz || c->args.clock.minimum_hz || c->args.clock.maximum_hz ||
             c->args.clock.saved_hz>GPUD_SETTINGS_MAX_HZ) return GPUD_GPU_INVALID;
+        break;
+    case GPUD_GPU_SET_MEMORY:
+        args=sizeof(c->args.memory_set);
+        if (c->args.memory_set.item>=GPUD_GPU_MEMORY_ITEMS || c->args.memory_set.reason || c->args.memory_set.limit_bytes ||
+            (c->args.memory_set.bytes&((1ULL<<20)-1)) || (c->args.memory_set.bytes>>20)>GPUD_SETTINGS_MAX_MIB) return GPUD_GPU_INVALID;
         break;
     case GPUD_GPU_IMPORT_SURFACE:
         args=sizeof(uint64_t);
@@ -107,7 +112,8 @@ unsigned int gpud_gpu_validate(const struct gpud_gpu_request *request)
     }
     if (!zero(c->args.bytes+args,sizeof(c->args)-args)) return GPUD_GPU_INVALID;
     if (c->opcode==GPUD_GPU_HELLO || c->opcode==GPUD_GPU_STATS || c->opcode==GPUD_GPU_GET_BACKEND || c->opcode==GPUD_GPU_GET_MEMORY_LIMITS ||
-        c->opcode==GPUD_GPU_GET_CLOCK || c->opcode==GPUD_GPU_SET_CLOCK) {
+        c->opcode==GPUD_GPU_GET_CLOCK || c->opcode==GPUD_GPU_SET_CLOCK ||
+        c->opcode==GPUD_GPU_GET_MEMORY || c->opcode==GPUD_GPU_SET_MEMORY) {
         if (c->session || request->ports[0].name) return GPUD_GPU_INVALID;
     } else if (!MACH_PORT_VALID(request->ports[0].name)) return GPUD_GPU_INVALID;
     return 0;

@@ -8,6 +8,7 @@
 #include "gpud_gpu_memory.h"
 #include "gpud_gpu_backend.h"
 #include "gpud_gpu_account.h"
+#include "gpud_settings.h"
 #include "gpud_trace.h"
 #include "gpud_gpu_span.h"
 #include "gpud_gpu_address.h"
@@ -1939,6 +1940,7 @@ static int gpu_import_error(int result)
     if (result==kIOReturnNoResources) return -ENOSPC;
     return result==kIOReturnNoMemory ? -ENOMEM : -EINVAL;
 }
+static uint64_t driver_limit=kPIEGfxClientMemoryLimit;
 int gpud_gpu_memory_import_dma(unsigned int port, struct gpud_gpu_memory *memory)
 {
     *memory = (struct gpud_gpu_memory){0};
@@ -1965,7 +1967,7 @@ int gpud_gpu_memory_import_dma(unsigned int port, struct gpud_gpu_memory *memory
         unsigned long long buffers=0,imports=0,bytes=0;
         gpud_gpu_memory_counts(&buffers,&imports,&bytes);
         fprintf(stderr, "pie-gpud: GPU ImportSurface result=%#x expected=0 errno=%d expected=0 requested_bytes=%llu tracked_GPU_buffers=%llu tracked_GPU_imports=%llu tracked_GPU_bytes=%llu kernel_client_object_limit=%u kernel_client_byte_limit=%llu\n",
-            result,-gpu_import_error(result),length,buffers,imports,bytes,kPIEGfxMaxMemoryObjects,kPIEGfxClientMemoryLimit);
+            result,-gpu_import_error(result),length,buffers,imports,bytes,kPIEGfxMaxMemoryObjects,driver_limit);
         gpud_gpu_device_uncharge(m->accounted); surface_drop(info.id); free(m);
         return gpu_import_error(result);
     }
@@ -2058,11 +2060,66 @@ void gpud_gpu_memory_counts(unsigned long long *buffers, unsigned long long *imp
     pthread_mutex_unlock(&memory_lock);
 }
 
+static int driver_limit_call(uint64_t limit,uint64_t *largest)
+{
+    uint64_t reply[3]={0};
+    uint32_t count=3;
+    kern_return_t result=IOConnectCallScalarMethod(connection,kPIEGfxMemoryLimit,&limit,1,reply,&count);
+    if (!limit && result==kIOReturnUnsupported) {
+        fprintf(stderr,"pie-gpud: PIEGfx MemoryLimit unsupported\n");
+        return -ENOTSUP;
+    }
+    int error=result || count!=3 || !reply[0] || reply[1]<reply[0] || (limit && reply[0]!=limit)?-EIO:0;
+    if (!error) { driver_limit=reply[0]; if (largest) *largest=reply[1]; }
+    fprintf(stderr,"pie-gpud: PIEGfx memory limit request=%llu result=%#x limit=%llu largest=%llu held=%llu\n",
+        limit,result,reply[0],reply[1],reply[2]);
+    return error;
+}
+static int driver_limit_adjustable;
+int gpud_gpu_limit_set(unsigned long long total)
+{
+    if (!driver_limit_adjustable || total==driver_limit) return 0;
+    if (!driver_limit_call(total,NULL)) return 0;
+    if (driver_limit_call(0,NULL)) driver_limit=0;
+    return -EIO;
+}
+static uint64_t surface_client_limit(uint64_t ram)
+{
+    uint64_t limit=0;
+    io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("IOSurfaceRoot"));
+    CFTypeRef value=service?IORegistryEntryCreateCFProperty(service,CFSTR("IOSurfaceLimitClient"),kCFAllocatorDefault,0):NULL;
+    if (service) IOObjectRelease(service);
+    if (value && CFGetTypeID(value)==CFNumberGetTypeID()) CFNumberGetValue(value,kCFNumberSInt64Type,&limit);
+    if (value) CFRelease(value);
+    return limit?limit:ram/4;
+}
 int gpud_gpu_limits_start(void)
 {
-    uint64_t ram=0; size_t bytes=sizeof(ram);
+    uint64_t ram=0,largest=~0ULL; size_t bytes=sizeof(ram);
     if (sysctlbyname("hw.memsize",&ram,&bytes,NULL,0) || bytes!=sizeof(ram) || !ram) return -EIO;
     struct gpud_display_memory display_stats; gpud_display_memory(&display_stats);
-    return gpud_gpu_account_init(ram,display_stats.pool_capacity,kPIEGfxClientMemoryLimit,kPIEGfxMaxMemoryObjects,"/etc/pie/gpud.conf");
+    int probe=driver_limit_call(0,&largest);
+    driver_limit_adjustable=!probe;
+    int error=gpud_gpu_account_init(ram,display_stats.pool_capacity,largest,kPIEGfxMaxMemoryObjects,"/etc/pie/gpud.conf");
+    if (error) return error;
+    gpud_gpu_account_surfaces(surface_client_limit(ram),
+        kIOSurfaceABIMaxAllocSize<kPIEGfxClientMemoryLimit?kIOSurfaceABIMaxAllocSize:kPIEGfxClientMemoryLimit);
+    struct gpud_settings settings;
+    gpud_settings_get(&settings);
+    gpud_gpu_account_configure(settings.gpu_memory);
+    struct gpud_gpu_memory_state memory;
+    gpud_gpu_account_memory(&memory);
+    if ((probe && probe!=-ENOTSUP) || gpud_gpu_limit_set(memory.values[GPUD_GPU_MEMORY_TOTAL].active_bytes)) {
+        fprintf(stderr,"pie-gpud: GPU memory %s, limiting total to %llu bytes\n",
+            probe?"limit read from PIEGfx failed":"total refused by PIEGfx",kPIEGfxClientMemoryLimit);
+        gpud_gpu_account_ceiling(kPIEGfxClientMemoryLimit);
+        gpud_gpu_account_memory(&memory);
+    }
+    for (unsigned int i=0;i<GPUD_GPU_MEMORY_ITEMS;i++) {
+        const struct gpud_gpu_memory_value *v=&memory.values[i];
+        fprintf(stderr,"pie-gpud: GPU memory %s saved=%llu active=%llu range=%llu..%llu%s\n",gpud_settings_memory_name(i),
+            v->saved_bytes,v->active_bytes,v->minimum_bytes,v->maximum_bytes,
+            v->flags&GPUD_GPU_MEMORY_REFUSED?"; saved value not possible on this device, using auto":"");
+    }
+    return 0;
 }
-

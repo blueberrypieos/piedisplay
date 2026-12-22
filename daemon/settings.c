@@ -17,7 +17,7 @@ static unsigned int changed_next;
 int gpud_settings_load(void)
 {
     struct gpud_settings loaded = {0};
-    int fd = open(GPUD_SETTINGS_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(GPUD_SETTINGS_PATH, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         int error = errno;
         if (error != ENOENT) fprintf(stderr, "pie-gpud: settings %s open errno=%d; using auto\n", GPUD_SETTINGS_PATH, error);
@@ -57,14 +57,13 @@ void gpud_settings_get(struct gpud_settings *settings)
 {
     pthread_mutex_lock(&settings_lock); *settings = current; pthread_mutex_unlock(&settings_lock);
 }
-static int sync_directory(void)
+static void sync_directory(void)
 {
     char directory[] = GPUD_SETTINGS_PATH;
     int fd = open(dirname(directory), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return -errno;
-    int error = fsync(fd) ? -errno : 0;
-    if (close(fd) && !error) error = -EIO;
-    return error;
+    int error = fd < 0 || fsync(fd) ? errno : 0;
+    if (fd >= 0 && close(fd) && !error) error = errno;
+    if (error) fprintf(stderr, "pie-gpud: settings %s directory sync errno=%d\n", GPUD_SETTINGS_PATH, error);
 }
 static int save(const struct gpud_settings *next)
 {
@@ -73,7 +72,8 @@ static int save(const struct gpud_settings *next)
     if (length < 0) return length;
     if (!length) {
         if (unlink(GPUD_SETTINGS_PATH)) return errno == ENOENT ? 0 : -errno;
-        return sync_directory();
+        sync_directory();
+        return 0;
     }
     char directory[] = GPUD_SETTINGS_PATH;
     if (mkdir(dirname(directory), 0755) && errno != EEXIST) return -errno;
@@ -85,8 +85,8 @@ static int save(const struct gpud_settings *next)
     if (fchmod(fd, 0644) || write(fd, text, (size_t)length) != length || fsync(fd)) error = errno ? -errno : -EIO;
     if (close(fd) && !error) error = -EIO;
     if (!error && rename(temporary, GPUD_SETTINGS_PATH)) error = -errno;
-    if (!error) error = sync_directory();
     if (error) unlink(temporary);
+    else sync_directory();
     return error;
 }
 static int update(const struct gpud_settings *next)
@@ -101,6 +101,15 @@ int gpud_settings_set_gpu_clock(unsigned long long hz)
     pthread_mutex_lock(&settings_lock);
     struct gpud_settings next = current;
     next.gpu_clock_hz = hz;
+    int error = update(&next);
+    pthread_mutex_unlock(&settings_lock);
+    return error;
+}
+int gpud_settings_set_gpu_memory(unsigned int item, unsigned long long bytes)
+{
+    pthread_mutex_lock(&settings_lock);
+    struct gpud_settings next = current;
+    next.gpu_memory[item] = bytes;
     int error = update(&next);
     pthread_mutex_unlock(&settings_lock);
     return error;

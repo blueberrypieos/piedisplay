@@ -3,7 +3,7 @@ Section: admin
 Priority: optional
 Maintainer: Maxwell <maxwell@blueberrypieos.com>
 Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.6),
- piegfx-dev (>= 3), pieosurface-dev (>= 4), pieosurfaceframework-dev (>= 4),
+ piegfx-dev (>= 4), pieosurface-dev (>= 4), pieosurfaceframework-dev (>= 4),
  python3
 Standards-Version: 4.7.4
 Homepage: https://github.com/blueberrypieos/piedisplay
@@ -13,8 +13,8 @@ Rules-Requires-Root: no
 
 Package: piedisplay
 Architecture: darwin-arm64
-Depends: blueberry-pie-os-init (>= 7), piegfx (>= 3), pieosurface (>= 4), pieosurfaceframework (>= 4), corefoundation, iokit, libsystem
-Breaks: libweston-16-0 (<< 16.0.1+ds2-3), mesa-vulkan-drivers (<< 26.2.5+ds1-2), piegpu-core (<< 4)
+Depends: blueberry-pie-os-init (>= 7), piegfx (>= 4), pieosurface (>= 4), pieosurfaceframework (>= 4), corefoundation, iokit, libsystem
+Breaks: libweston-16-0 (<< 16.0.1+ds2-3), mesa-vulkan-drivers (<< 26.3.2+ds1-3), piegpu-core (<< 4)
 Provides: pie-gpud-driver-abi-1
 Description: display service for PIE boards
  pie-gpud provides the Mach services for display modes, surface scan-out and

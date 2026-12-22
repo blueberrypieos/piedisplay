@@ -71,6 +71,7 @@ void gpud_hud_off(unsigned int output);
 void gpud_hud_submitted(unsigned int output, unsigned int changes);
 unsigned int gpud_timelines_refs(void);
 int gpud_gpu_limits_start(void);
+int gpud_gpu_limit_set(unsigned long long total);
 void gpud_gpu_budget_get(struct gpud_gpu_account *budget);
 void gpud_gpu_budget_put(struct gpud_gpu_account *budget);
 int gpud_gpu_budget_charge(struct gpud_gpu_account *budget, unsigned long long bytes);

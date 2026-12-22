@@ -13,12 +13,16 @@
 static const char usage[]="usage: pie-gpuctl planes|stats|hud [on|off|status]\n"
     "       pie-gpuctl authorize PID\n"
     "       pie-gpuctl gpu clock [auto|MHZ]\n"
+    "       pie-gpuctl gpu memory [total|program|buffer [auto|SIZE]]\n"
     "       pie-gpuctl display mode [OUTPUT] [WxH@HZ|auto]\n"
     "       Root can authorize a display owner. PID 0 clears authorization.\n"
-    "       Root can set the GPU clock and the display mode of each output. They\n"
-    "       are kept across restarts. auto removes the saved value. OUTPUT may be\n"
-    "       left out when one output is connected. A new display mode restarts\n"
-    "       the login session when one is running.\n";
+    "       Root can set the GPU clock, the GPU memory limits and the display mode\n"
+    "       of each output. They are kept across restarts. SIZE is a number with M\n"
+    "       or G, such as 256M or 2G. total is shared by all programs, program is\n"
+    "       the most one program may use and buffer the largest single buffer. auto\n"
+    "       removes the saved value. OUTPUT may be left out when one output is\n"
+    "       connected. A new display mode restarts the login session when one is\n"
+    "       running.\n";
 static const char *result_text(int result)
 {
     switch (result) {
@@ -102,6 +106,80 @@ static int gpu_clock(const char *value)
     }
     if (error) { fprintf(stderr,"pie-gpuctl: GPU clock %s: %s (result=%d)\n",value,result_text(error),error); return 1; }
     return gpu_clock(NULL);
+}
+static const char *size_text(char *text,size_t size,unsigned long long bytes)
+{
+    unsigned long long mib=bytes>>20;
+    if (mib && !(mib%1024)) snprintf(text,size,"%lluG",mib/1024);
+    else snprintf(text,size,"%lluM",mib);
+    return text;
+}
+static void memory_print(const struct gpud_gpu_memory_state *m,int v3d)
+{
+    char a[24],b[24],c[24];
+    printf("%-10s%-10s%-10s%s\n","limit","saved","in force","allowed");
+    for (unsigned int i=0;i<GPUD_GPU_MEMORY_ITEMS;i++) {
+        const struct gpud_gpu_memory_value *v=&m->values[i];
+        printf("%-10s%-10s%-10s",gpud_settings_memory_name(i),v->saved_bytes?size_text(a,sizeof(a),v->saved_bytes):"auto",
+            size_text(b,sizeof(b),v->active_bytes));
+        printf("%s to %s\n",size_text(a,sizeof(a),v->minimum_bytes),size_text(c,sizeof(c),v->maximum_bytes));
+    }
+    printf("in use: %s by all programs, %s of the total kept for the display\n",
+        size_text(a,sizeof(a),m->used_bytes+(1ULL<<20)-1),size_text(b,sizeof(b),m->reserve_bytes));
+    for (unsigned int i=0;i<GPUD_GPU_MEMORY_ITEMS;i++) {
+        const struct gpud_gpu_memory_value *v=&m->values[i];
+        if (v->flags&GPUD_GPU_MEMORY_REFUSED)
+            printf("%s: the saved %s is not possible on this device, auto is used\n",
+                gpud_settings_memory_name(i),size_text(a,sizeof(a),v->saved_bytes));
+    }
+    unsigned long long vulkan=v3d?129:128;
+    if (m->values[GPUD_GPU_MEMORY_BUFFER].active_bytes>>20<vulkan)
+        printf("warning: Vulkan programs may expect buffers of %lluM on this GPU\n",vulkan);
+}
+static int memory_refused(const char *name,const char *value,const struct gpud_gpu_memory_set *set)
+{
+    char limit[24];
+    size_text(limit,sizeof(limit),set->limit_bytes);
+    fprintf(stderr,"pie-gpuctl: GPU memory %s %s: ",name,value);
+    switch (set->reason) {
+    case GPUD_GPU_MEMORY_TOO_SMALL: fprintf(stderr,"too small, the least is %s",limit); break;
+    case GPUD_GPU_MEMORY_ABOVE_DEVICE: fprintf(stderr,"too large, this device allows at most %s",limit); break;
+    case GPUD_GPU_MEMORY_ABOVE_TOTAL: fprintf(stderr,"too large, the total leaves at most %s; raise the total first",limit); break;
+    case GPUD_GPU_MEMORY_ABOVE_PROGRAM: fprintf(stderr,"too large, one program may use %s; raise the program limit first",limit); break;
+    case GPUD_GPU_MEMORY_BELOW_PROGRAM: fprintf(stderr,"too small for the saved program limit of %s; lower that first or set it to auto",limit); break;
+    case GPUD_GPU_MEMORY_BELOW_BUFFER: fprintf(stderr,"too small for the saved buffer limit of %s; lower that first or set it to auto",limit); break;
+    case GPUD_GPU_MEMORY_DRIVER_REFUSED: fputs("the GPU driver refused the new total",stderr); break;
+    default: fputs("refused",stderr); break;
+    }
+    fputs("\nNothing was saved.\n",stderr);
+    return 1;
+}
+static int gpu_memory(const char *name,const char *value)
+{
+    unsigned int item=0;
+    unsigned long long bytes=0;
+    if (name) {
+        while (item<GPUD_GPU_MEMORY_ITEMS && strcmp(name,gpud_settings_memory_name(item))) item++;
+        if (item==GPUD_GPU_MEMORY_ITEMS || (value && strcmp(value,"auto") && gpud_settings_size(value,&bytes))) { fputs(usage,stderr); return 64; }
+    }
+    struct gpud_gpu_call call={.opcode=value?GPUD_GPU_SET_MEMORY:GPUD_GPU_GET_MEMORY};
+    if (value) call.args.memory_set=(struct gpud_gpu_memory_set){.item=item,.bytes=bytes};
+    struct gpud_gpu_result_data reply;
+    int error=gpu_call(&call,&reply);
+    if ((error==GPUD_GPU_INVALID || error==GPUD_GPU_IO) && value && reply.args.memory_set.reason)
+        return memory_refused(name,value,&reply.args.memory_set);
+    if (error) {
+        fprintf(stderr,"pie-gpuctl: GPU memory%s%s%s%s: %s (result=%d)\n",name?" ":"",name?name:"",value?" ":"",value?value:"",result_text(error),error);
+        return 1;
+    }
+    const struct gpud_gpu_memory_state *m=&reply.args.memory;
+    if (m->version!=GPUD_GPU_MEMORY_VERSION || m->size<sizeof(*m)) { fputs("pie-gpuctl: GPU memory: malformed reply\n",stderr); return 1; }
+    memory_print(m,(reply.capabilities&GPUD_GPU_CAP_V3D)!=0);
+    if (!value) return 0;
+    puts("In force now. Start running programs again to see the new limits.");
+    if (m->used_bytes+m->reserve_bytes>m->values[GPUD_GPU_MEMORY_TOTAL].active_bytes)
+        puts("Programs hold more than the new total. They get no more GPU memory until enough is released.");
+    return 0;
 }
 static int mode_get(struct display_client *c,unsigned int index,struct gpud_display_setting_reply *out)
 {
@@ -248,6 +326,8 @@ static int display_mode(const char *first,const char *second)
 int main(int argc,char **argv)
 {
     if (argc>=3 && argc<=4 && !strcmp(argv[1],"gpu") && !strcmp(argv[2],"clock")) return gpu_clock(argc==4?argv[3]:NULL);
+    if (argc>=3 && argc<=5 && !strcmp(argv[1],"gpu") && !strcmp(argv[2],"memory"))
+        return gpu_memory(argc>=4?argv[3]:NULL,argc==5?argv[4]:NULL);
     if (argc>=3 && argc<=5 && !strcmp(argv[1],"display") && !strcmp(argv[2],"mode"))
         return display_mode(argc>=4?argv[3]:NULL,argc==5?argv[4]:NULL);
     if (argc<2 || argc>3) { fputs(usage,stderr); return 64; }

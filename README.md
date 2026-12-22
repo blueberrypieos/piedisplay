@@ -48,7 +48,7 @@ Clients can include `<pie/gpud_display.h>` from piedisplay-dev and call
 service and returns zero on success, a positive display result on
 refusal or a negative errno on a local error.
 
-## GPU clock and display mode
+## GPU clock, GPU memory and display mode
 
     pie-gpuctl gpu clock [auto|MHZ]
     pie-gpuctl display mode [OUTPUT] [WxH@HZ|auto]
@@ -71,11 +71,50 @@ Its applications close. The mode list and the saved modes come from the
 display service operation `MODE_GET`, which any user may send. It returns
 no EDID.
 
+### GPU memory
+
+    pie-gpuctl gpu memory [total|program|buffer [auto|SIZE]]
+
+There are three limits. `total` is what all programs share. `program` is the
+most one program may use. `buffer` is the largest single buffer. Without a
+value the command prints all three with the saved value, the value in force,
+the range this device allows and the memory in use. Any user can read them.
+Only root can set a value. SIZE is a number with `M` or `G`, such as `256M`
+or `2G`. `auto` picks the value from the RAM size:
+
+| RAM | total | program | buffer |
+| --- | --- | --- | --- |
+| 1 GB | 256M | 192M | 160M |
+| 2 GB | 512M | 384M | 192M |
+| 4 GB | 1G | 768M | 256M |
+| 8 GB and more | 2G | 1536M | 256M |
+
+The total can be up to half of the RAM and at most 4G. Part of it is kept
+for the display. One program can use up to a quarter of the RAM, which is the
+most pieosurface gives one program. One buffer can have 256M, the largest
+surface. A buffer limit must fit in the program limit, and the program limit
+in the total. pie-gpud refuses a value that breaks a rule, and pie-gpuctl
+prints the reason. Nothing is saved then.
+
+A new value is in force at once. Vulkan programs read the limits when they
+start, so restart them to use a larger one. A lower limit also applies to the
+next allocation of a running program. Memory in use is not taken away.
+
+If the GPU driver refuses a new total, the limits stay as they were.
+Limits for a class in `/etc/pie/gpud.conf` can reduce the program and buffer
+limits for that class.
+
+A saved value that this device does not allow stays in the file, for example
+after the card moves to a device with less RAM. The automatic value is used
+instead and pie-gpuctl says so.
+
 pie-gpud keeps the values in `/etc/pie/gpud-settings.conf` and reads it at
 start. `auto` removes a value. pie-gpud ignores the file unless it is a
 regular file owned by root and not writable by group or others.
 
     gpu-clock = 500000000
+    gpu-memory-total = 1024M
+    gpu-memory-program = 512M
     display-mode HDMI-A-1 = 1280x720@60
 
 ## Drivers

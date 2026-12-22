@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026 The Blueberry Pie OS Authors */
 #include "gpud_gpu_account.h"
+#include "gpud_memory_plan.h"
 #include <pthread.h>
 #include <errno.h>
 #include <limits.h>
@@ -21,8 +22,11 @@ struct gpud_gpu_account {
     struct reservation *reservations;
 };
 static pthread_mutex_t account_lock=PTHREAD_MUTEX_INITIALIZER;
-static struct class_allowance classes[3];
-static unsigned long long device_total,display_reserve,device_used,device_limit;
+static struct class_allowance classes[3],overrides[3];
+static struct gpud_memory_board board;
+static struct gpud_memory_plan active;
+static unsigned long long saved_memory[GPUD_GPU_MEMORY_ITEMS];
+static unsigned long long device_used,device_limit;
 static unsigned int device_objects,device_object_limit,live_budgets;
 static unsigned long long shared_refusals[2],shared_period_start;
 static unsigned long long account_now(void)
@@ -49,6 +53,7 @@ void gpud_gpu_account_report(void)
 }
 static unsigned long long rounded(unsigned long long value) { return value&~(GPU_PAGE_BYTES-1); }
 static unsigned long long smaller(unsigned long long a,unsigned long long b) { return a<b?a:b; }
+static unsigned long long larger(unsigned long long a,unsigned long long b) { return a>b?a:b; }
 static int read_allowances(const char *path)
 {
     if (!path) return 0;
@@ -63,29 +68,88 @@ static int read_allowances(const char *path)
         unsigned int index=!strcmp(name,"default")?0:!strcmp(name,"interactive")?1:!strcmp(name,"background")?2:3;
         if (index==3 || (seen&(1U<<index)) || physical<GPU_PAGE_BYTES || physical>device_limit || allocation<GPU_PAGE_BYTES || allocation>physical ||
             virtual<physical || virtual>((1ULL<<32)-(32ULL<<20)) || (physical|allocation|virtual)&(GPU_PAGE_BYTES-1)) { error=-EINVAL; break; }
-        classes[index]=(struct class_allowance){physical,allocation,virtual}; seen|=1U<<index;
+        overrides[index]=(struct class_allowance){physical,allocation,virtual}; seen|=1U<<index;
     }
     if (ferror(file)) error=-EIO;
     if (fclose(file) && !error) error=-EIO;
     return error;
+}
+static void apply_locked(void)
+{
+    gpud_memory_plan(&board,saved_memory,&active);
+    device_limit=active.value[GPUD_GPU_MEMORY_TOTAL]-active.reserve;
+    for (unsigned int i=0;i<3;i++) {
+        const struct class_allowance *own=&overrides[i];
+        unsigned long long physical=active.value[GPUD_GPU_MEMORY_PROGRAM],allocation=active.value[GPUD_GPU_MEMORY_BUFFER];
+        if (own->physical) {
+            physical=smaller(physical,own->physical);
+            allocation=smaller(allocation,own->allocation);
+        } else if (i==GPUD_GPU_CLASS_BACKGROUND) {
+            physical=rounded(physical/2);
+            allocation=smaller(allocation,rounded(physical/2));
+        }
+        unsigned long long virtual=own->virtual?own->virtual:smaller(physical*8,(1ULL<<32)-(32ULL<<20));
+        classes[i]=(struct class_allowance){physical,allocation,virtual};
+    }
 }
 int gpud_gpu_account_init(unsigned long long ram,unsigned long long pool,unsigned long long ceiling,unsigned int objects,const char *path)
 {
     pthread_mutex_lock(&account_lock);
     if (live_budgets || device_used || device_objects) { pthread_mutex_unlock(&account_lock); return -EBUSY; }
     if (!shared_exit_registered && !atexit(gpud_gpu_account_report)) shared_exit_registered=1;
-    device_total=rounded(smaller(ram/2,ceiling));
-    display_reserve=rounded(pool?smaller(pool/4,device_total/4):device_total/8);
-    device_limit=device_total-display_reserve; device_object_limit=objects;
-    if (device_limit<(16ULL<<20) || !objects) { pthread_mutex_unlock(&account_lock); return -ENOSPC; }
-    for (unsigned int i=0;i<3;i++) {
-        unsigned long long session=ram<=(1ULL<<30)?smaller(device_limit,128ULL<<20):device_limit;
-        unsigned long long physical=rounded(i==2?session/2:session);
-        classes[i]=(struct class_allowance){physical,rounded(smaller(physical/2,64ULL<<20)),rounded(smaller(physical*8,(1ULL<<32)-(32ULL<<20)))};
-    }
+    board=(struct gpud_memory_board){.ram=ram,.pool=pool,.total_limit=ceiling,.program_limit=~0ULL,.buffer_limit=~0ULL};
+    memset(saved_memory,0,sizeof(saved_memory)); memset(overrides,0,sizeof(overrides));
+    device_object_limit=objects;
+    apply_locked();
+    if (device_limit<(16ULL<<20) || !objects) { device_limit=0; pthread_mutex_unlock(&account_lock); return -ENOSPC; }
     int error=read_allowances(path);
     if (error) { device_limit=0; memset(classes,0,sizeof(classes)); }
+    else apply_locked();
     pthread_mutex_unlock(&account_lock); return error;
+}
+void gpud_gpu_account_ceiling(unsigned long long total)
+{
+    pthread_mutex_lock(&account_lock);
+    board.total_limit=total; apply_locked();
+    pthread_mutex_unlock(&account_lock);
+}
+void gpud_gpu_account_surfaces(unsigned long long program,unsigned long long buffer)
+{
+    pthread_mutex_lock(&account_lock);
+    board.program_limit=program; board.buffer_limit=buffer; apply_locked();
+    pthread_mutex_unlock(&account_lock);
+}
+unsigned long long gpud_gpu_account_planned(const unsigned long long *saved)
+{
+    struct gpud_memory_plan plan;
+    pthread_mutex_lock(&account_lock);
+    gpud_memory_plan(&board,saved,&plan);
+    pthread_mutex_unlock(&account_lock);
+    return plan.value[GPUD_GPU_MEMORY_TOTAL];
+}
+void gpud_gpu_account_configure(const unsigned long long *saved)
+{
+    pthread_mutex_lock(&account_lock);
+    memcpy(saved_memory,saved,sizeof(saved_memory)); apply_locked();
+    pthread_mutex_unlock(&account_lock);
+}
+unsigned int gpud_gpu_account_check(unsigned int item,unsigned long long bytes,unsigned long long *limit)
+{
+    pthread_mutex_lock(&account_lock);
+    unsigned int reason=gpud_memory_check(&board,saved_memory,item,bytes,limit);
+    pthread_mutex_unlock(&account_lock);
+    return reason;
+}
+void gpud_gpu_account_memory(struct gpud_gpu_memory_state *memory)
+{
+    pthread_mutex_lock(&account_lock);
+    *memory=(struct gpud_gpu_memory_state){.version=GPUD_GPU_MEMORY_VERSION,.size=sizeof(*memory),
+        .used_bytes=device_used,.reserve_bytes=active.reserve};
+    for (unsigned int i=0;i<GPUD_GPU_MEMORY_ITEMS;i++)
+        memory->values[i]=(struct gpud_gpu_memory_value){.saved_bytes=saved_memory[i],.active_bytes=active.value[i],
+            .minimum_bytes=active.minimum[i],.maximum_bytes=active.maximum[i],
+            .flags=active.refused&(1U<<i)?GPUD_GPU_MEMORY_REFUSED:0};
+    pthread_mutex_unlock(&account_lock);
 }
 struct gpud_gpu_account *gpud_gpu_account_create(unsigned int class)
 {
@@ -204,11 +268,16 @@ void gpud_gpu_class_limits(const struct gpud_gpu_account *budget,unsigned int cl
     pthread_mutex_lock(&account_lock);
     if (budget) class=budget->class;
     struct class_allowance allowance=classes[class<3?class:0];
+    if (budget) {
+        allowance.physical=larger(allowance.physical,budget->committed);
+        allowance.virtual=larger(allowance.virtual,budget->reserved);
+    }
+    unsigned long long shared=larger(larger(device_limit,device_used),allowance.physical);
     *limits=(struct gpud_gpu_memory_limits){.version=GPUD_GPU_MEMORY_LIMITS_VERSION,.size=sizeof(*limits),
-        .session_bytes=allowance.physical,.allocation_bytes=allowance.allocation,.shared_connection_bytes=device_limit,.session_virtual_bytes=allowance.virtual,
+        .session_bytes=allowance.physical,.allocation_bytes=allowance.allocation,.shared_connection_bytes=shared,.session_virtual_bytes=allowance.virtual,
         .max_bos=GPUD_GPU_MAX_SESSION_BOS,.max_jobs=GPUD_GPU_MAX_JOBS,.max_sessions=GPUD_GPU_MAX_SESSIONS,.max_shared_objects=device_object_limit,
-        .device_total_bytes=device_total,.display_reserve_bytes=display_reserve,.device_used_bytes=device_used,
-        .available_bytes=device_used<=device_limit?device_limit-device_used:0,.session_used_bytes=budget?budget->committed:0,
+        .device_total_bytes=shared+active.reserve,.display_reserve_bytes=active.reserve,.device_used_bytes=device_used,
+        .available_bytes=shared-device_used,.session_used_bytes=budget?budget->committed:0,
         .session_reserved_bytes=budget?budget->reserved:0,.client_class=budget?budget->class:class,.live_objects=device_objects};
     pthread_mutex_unlock(&account_lock);
 }
