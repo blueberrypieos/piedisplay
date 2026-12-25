@@ -3,6 +3,7 @@
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 # Usage: postinst configure|abort-remove|abort-deconfigure|triggered
 set -eu
+[ -z "${DPKG_ROOT:-}" ] || exit 0
 marker=/var/run/pie-gpud/driver-starts
 job=/System/Library/LaunchDaemons/com.blueberrypieos.system.gpud.plist
 piegfx_loaded() {

@@ -16,7 +16,7 @@
 #include "gpud_driver_host.h"
 #include "gpud_timeline.h"
 #include "gpud_settings.h"
-static int maintenance_error;
+static int maintenance_error,settled,restarting;
 static unsigned long long stable_from;
 static unsigned long long monotonic_ns(void)
 {
@@ -59,13 +59,22 @@ static void maintenance(void *context, unsigned long long now)
     }
     if (gpud_interrupt_errors() || gpud_memory_errors() || gpud_scheduling_errors() || gpud_timelines_retry()) maintenance_error = -5;
     if (gpud_retry_deadline(now) <= now) gpud_retry_buffers();
-    gpud_driver_starts_settle(stable_from,now,gpud_gpu_service_initialized());
+    settled|=gpud_driver_starts_settle(stable_from,now,gpud_gpu_service_initialized());
     arm_retry(now);
     gpud_loop_timer_set(GPUD_LOOP_DISPLAY,0,now+1000000000ULL,maintenance,NULL);
 }
+int gpud_display_restarting(void)
+{
+    if (!restarting && gpud_native_display_kept()) {
+        restarting=settled?1:-1;
+        fprintf(stderr,"pie-gpud: the kernel keeps the display; %s\n",settled?
+            "ending so that launchd starts the service again":"this start is not stable yet, going on without a display");
+    }
+    return restarting>0;
+}
 int gpud_run(unsigned int disabled,unsigned long long started_ns)
 {
-    maintenance_error=0;
+    maintenance_error=settled=restarting=0;
     stable_from=gpud_loop_now();
     unsigned long long run_began=monotonic_ns();
     gpud_settings_load();
@@ -114,6 +123,7 @@ int gpud_run(unsigned int disabled,unsigned long long started_ns)
     gpud_loop_timer_set(GPUD_LOOP_DISPLAY,0,gpud_loop_now(),maintenance,NULL);
     while (!error && !maintenance_error && !gpud_should_stop()) {
         error=gpud_display_service_step();
+        if (!error && gpud_display_restarting()) error=-5;
     }
     if (!error) error=maintenance_error;
     if (!error && gpud_should_stop()) release=1;

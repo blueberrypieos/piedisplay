@@ -39,6 +39,7 @@
 #define GPUD_DISPLAY_CAP_COPY 128ULL
 #define GPUD_DISPLAY_CAP_PLANES 256ULL
 #define GPUD_DISPLAY_CAP_HUD 512ULL
+#define GPUD_DISPLAY_CAP_LAYOUTS 1024ULL
 #define GPUD_DISPLAY_FOURCC_XRGB8888 0x34325258U
 #define GPUD_DISPLAY_FOURCC_ARGB8888 0x34325241U
 #define GPUD_DISPLAY_FOURCC_RGB565 0x36314752U
@@ -51,6 +52,12 @@
 #define GPUD_DISPLAY_PLANE_CAN_ALPHA 4U
 #define GPUD_DISPLAY_PLANE_CPU_READ 8U
 #define GPUD_DISPLAY_STATE_DIRECT 1U
+#define GPUD_DISPLAY_STATE_MATRIX_SHIFT 4U
+#define GPUD_DISPLAY_STATE_MATRIX_MASK 0x70U
+#define GPUD_DISPLAY_STATE_MATRIX_BT601 0x10U
+#define GPUD_DISPLAY_STATE_MATRIX_BT709 0x20U
+#define GPUD_DISPLAY_STATE_MATRIX_BT2020 0x30U
+#define GPUD_DISPLAY_STATE_RANGE_FULL 0x80U
 #define GPUD_DISPLAY_PRESENT_COPY 1U
 #define GPUD_DISPLAY_PRESENT_TARGET_MISSED 2U
 #define GPUD_DISPLAY_RECOVERY_NONE 0U
@@ -113,7 +120,8 @@ struct gpud_display_output {
 struct gpud_display_format { uint32_t fourcc, reserved; uint64_t modifier; };
 /* possible_outputs contains output_count output IDs for this plane. Scaling
  * limits are unsigned 16.16 ratios of destination size to source size.
- * Format pairs are exact. ARGB8888 uses premultiplied alpha. A reserved
+ * Format pairs are exact. ATOMIC returns EINVAL for a buffer whose format and
+ * modifier are not in the list of its plane. ARGB8888 uses premultiplied alpha. A reserved
  * HUD plane cannot be named in ATOMIC. Missing overlays are optional.
  */
 struct gpud_display_plane {
@@ -124,10 +132,15 @@ struct gpud_display_plane {
     char name[16];
     struct gpud_display_format formats[GPUD_DISPLAY_MAX_FORMATS];
 };
-/* Only single-plane linear buffers are currently supported. All unused
- * offsets and pitches must be zero. The addressed span must fit in the
- * IOSurface allocation. Page-aligned trailing padding is accepted and
- * the full allocation is charged. Layout is immutable until release.
+/* The layout must equal the layout of the IOSurface, plane by plane. Offsets
+ * count from the start of the surface. The first plane is at offset 0 and the
+ * others at multiples of 4096. Linear pitches are multiples of 64. All unused
+ * offsets and pitches must be zero. Each plane must fit in the IOSurface
+ * allocation. Page-aligned trailing padding is accepted and the full
+ * allocation is charged. Layout is immutable until release.
+ * One client plane must list the format and modifier. Send a buffer with
+ * several planes or a modifier only when HELLO reports
+ * GPUD_DISPLAY_CAP_LAYOUTS. Otherwise the service returns EINVAL.
  */
 struct gpud_display_buffer_layout {
     uint32_t width, height, fourcc, plane_count;
@@ -139,6 +152,12 @@ struct gpud_display_buffer_layout {
  * null descriptor. Every plane in this complete output state names one
  * imported buffer. Unlisted client planes are disabled. Global alpha
  * is 0..65535. There are no per-plane completion cookies.
+ * flags holds GPUD_DISPLAY_STATE_* bits. For a Y'CbCr buffer they also name
+ * the matrix and the range. Matrix 0 means BT.709. The range is limited
+ * unless GPUD_DISPLAY_STATE_RANGE_FULL is set. The service does not read
+ * these from the IOSurface, so pass the values of the surface. It returns
+ * EINVAL for these bits with another buffer or without
+ * GPUD_DISPLAY_CAP_LAYOUTS.
  */
 struct gpud_display_atomic_plane {
     uint32_t plane_id, buffer, flags, alpha;

@@ -694,12 +694,12 @@ static int start_counted, start_release;
 #define START_NAME_SIZE (3 * GPUD_PLATFORM_PATH_SIZE)
 static char start_names[GPUD_DRIVER_MAX * START_NAME_SIZE];
 static int start_incomplete;
-static void starts_write(unsigned int starts)
+static int starts_write(unsigned int starts)
 {
     if (!starts) {
-        if (unlink(start_marker) && errno != ENOENT)
-            fprintf(stderr, "pie-gpud: driver start marker %s not removed errno=%d\n", start_marker, errno);
-        return;
+        if (!unlink(start_marker) || errno == ENOENT) return 0;
+        fprintf(stderr, "pie-gpud: driver start marker %s not removed errno=%d\n", start_marker, errno);
+        return -1;
     }
     char directory[GPUD_PLATFORM_PATH_SIZE];
     snprintf(directory, sizeof(directory), "%s", start_marker);
@@ -716,6 +716,7 @@ static void starts_write(unsigned int starts)
     if (fd < 0 || write(fd, text, (size_t)length) != length)
         fprintf(stderr, "pie-gpud: driver start marker %s not written errno=%d\n", start_marker, errno);
     if (fd >= 0) close(fd);
+    return 0;
 }
 static void starts_add(const char *name)
 {
@@ -824,14 +825,13 @@ int gpud_driver_starts_settle(unsigned long long began_ns, unsigned long long no
 {
     if (!start_marker || !gpu_initialized || now_ns < began_ns ||
         now_ns - began_ns < GPUD_DRIVER_STABLE_SECONDS * 1000000000ULL) return 0;
-    if (start_counted || starts_seen) {
-        starts_write(0);
+    int kept = (start_counted || starts_seen) && starts_write(0);
+    if (!kept && (start_counted || starts_seen))
         fprintf(stderr, "pie-gpud: driver start marker %s cleared after a stable run\n", start_marker);
-    }
     start_marker = NULL;
     start_counted = 0;
     starts_seen = 0;
-    return 1;
+    return !kept;
 }
 #define GPU(call) GPUD_AS(gpu_owner(), gpu()->call)
 #define GPU_VOID(call) GPUD_AS_VOID(gpu_owner(), gpu()->call)

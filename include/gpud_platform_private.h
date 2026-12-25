@@ -57,7 +57,9 @@ int gpud_console_buffer(unsigned int width, unsigned int height, struct gpud_fra
 int gpud_console_acquire_live(struct gpud_framebuffer *fb, unsigned long long *bus);
 int gpud_console_shown(void);
 void gpud_console_hidden(void);
+void gpud_console_present(int presenting);
 int gpud_display_surface(unsigned int port, struct gpud_surface *surface);
+int gpud_display_surface_layout(unsigned int port, struct gpud_surface_layout *layout);
 void gpud_surface_release(void *handle);
 int gpud_display_unrecovered(void);
 void gpud_retire_buffers(void);

@@ -28,6 +28,7 @@ static int driven_console(void) { return driven && gpud_driver_console(); }
 static int stop_driven(const struct gpud_driver_display *display)
 {
     int error=GPUD_AS(gpud_display_owner(), display->stop());
+    gpud_native_display_shown(error==GPUD_DRIVER_SCANOUT_KEPT);
     if (error==GPUD_DRIVER_SCANOUT_KEPT) return 0;
     if (!error) gpud_retire_buffers();
     return error;
@@ -35,7 +36,7 @@ static int stop_driven(const struct gpud_driver_display *display)
 static int start_driver_display(const struct gpud_driver_display *display)
 {
     int error = driver_result(GPUD_AS(gpud_display_owner(), display->start()));
-    if (error) return error;
+    if (error) { gpud_native_display_shown(0); return error; }
     int recovery=!!(gpud_device_info()->conditions&kPIEGfxConditionConsoleRecovery);
     if (!gpud_driver_console()) { backend=display->ops; driven=display; native_active=1; native_recovery=recovery; return 0; }
     unsigned int count = 0;
@@ -127,7 +128,8 @@ unsigned long long gpud_display_capabilities(void)
     if (backend == &gpud_rkvop_display_ops) return gpud_rkvop_capabilities();
     return GPUD_DISPLAY_CAP_AVAILABLE | GPUD_DISPLAY_CAP_SURFACES | GPUD_DISPLAY_CAP_ATOMIC |
         (backend->vblank && backend->vblank_arm ? GPUD_DISPLAY_CAP_VBLANK : 0) | GPUD_DISPLAY_CAP_TIMELINES |
-        GPUD_DISPLAY_CAP_PLANES | GPUD_DISPLAY_CAP_HUD | (driven ? driven->capabilities : 0);
+        GPUD_DISPLAY_CAP_PLANES | GPUD_DISPLAY_CAP_HUD | (driven ? driven->capabilities : 0) |
+        (driven && gpud_display_driver()->minor >= GPUD_DRIVER_LAYOUT_MINOR ? GPUD_DISPLAY_CAP_LAYOUTS : 0);
 }
 int gpud_display_recovery_ready(void)
 {
@@ -140,8 +142,11 @@ int gpud_display_prepare(void)
     if (!backend) return -ENODEV;
     if (backend!=&gpud_copy_display_ops && !native_active) {
         int error=gpud_connect();
-        if (!error) error=backend==&gpud_rkvop_display_ops?gpud_rkvop_start():
-            backend==&gpud_sunxide_display_ops?gpud_sunxide_start():driven?driver_result(GPUD_AS(gpud_display_owner(), driven->start())):-ENODEV;
+        if (!error) {
+            error=backend==&gpud_rkvop_display_ops?gpud_rkvop_start():
+                backend==&gpud_sunxide_display_ops?gpud_sunxide_start():driven?driver_result(GPUD_AS(gpud_display_owner(), driven->start())):-ENODEV;
+            if (error) gpud_native_display_shown(0);
+        }
         if (error) {
             gpud_native_display_release(); native_error=error<0?error:-EIO; return native_error;
         }
@@ -169,7 +174,15 @@ static int backend_error(void)
     return backend && !native_active && backend!=&gpud_copy_display_ops?-ENODEV:0;
 }
 int gpud_display_prepared(void) { return backend && !backend_error(); }
-void gpud_display_owned(void) { if (backend && !backend_error() && backend->owned) GPUD_AS_VOID(display_owner(), backend->owned()); }
+void gpud_display_owned(void)
+{
+    if (!backend || backend_error() || !backend->owned) return;
+    gpud_console_present(1);
+    GPUD_AS_VOID(display_owner(), backend->owned());
+    gpud_console_present(0);
+    if (driven && gpud_set_graphics(1))
+        fprintf(stderr,"pie-gpud: the text console did not enter graphics mode after a mode set; it may receive keys typed on the desktop\n");
+}
 int gpud_display_outputs(unsigned int index, struct gpud_display_output *out, unsigned int *count, unsigned long long *gen)
 {
     memset(out, 0, sizeof(*out)); *count = 0; *gen = 1;

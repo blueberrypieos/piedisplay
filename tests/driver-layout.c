@@ -225,3 +225,11 @@ _Static_assert(offsetof(struct gpud_platform_counters,scheduling_errors)==64,"gp
 _Static_assert(offsetof(struct gpud_platform_counters,reserved)==68,"gpud_platform_counters.reserved ABI");
 _Static_assert(offsetof(struct gpud_platform_counters,interrupt_latency)==72,"gpud_platform_counters.interrupt_latency ABI");
 _Static_assert(GPUD_DRIVER_V1_SIZE==176&&GPUD_DRIVER_ABI_VERSION==1U,"driver ABI 1 size");
+_Static_assert(sizeof(struct gpud_surface_layout)==64,"gpud_surface_layout ABI");
+_Static_assert(offsetof(struct gpud_surface_layout,modifier)==0,"gpud_surface_layout.modifier ABI");
+_Static_assert(offsetof(struct gpud_surface_layout,offsets)==8,"gpud_surface_layout.offsets ABI");
+_Static_assert(offsetof(struct gpud_surface_layout,pitches)==40,"gpud_surface_layout.pitches ABI");
+_Static_assert(offsetof(struct gpud_surface_layout,plane_count)==56,"gpud_surface_layout.plane_count ABI");
+_Static_assert(offsetof(struct gpud_surface_layout,reserved)==60,"gpud_surface_layout.reserved ABI");
+_Static_assert(GPUD_DRIVER_ABI_VERSION==1 && GPUD_DRIVER_ABI_MINOR==2 && GPUD_DRIVER_GPU_MINOR==1 &&
+    GPUD_DRIVER_LAYOUT_MINOR==2,"driver ABI version");

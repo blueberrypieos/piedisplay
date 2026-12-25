@@ -3,6 +3,7 @@
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 # Usage: prerm remove|deconfigure
 set -eu
+[ -z "${DPKG_ROOT:-}" ] || exit 0
 case "${1:-}" in
 	remove|deconfigure)
 		ctl=$(command -v launchctl || true)

@@ -15,3 +15,13 @@ _Static_assert(GPUD_DISPLAY_MODE_GET==15 && GPUD_DISPLAY_MODE_SET==16,"display m
 _Static_assert(offsetof(struct gpud_display_request,data.mode)==192,"display mode request offset");
 _Static_assert(sizeof(struct gpud_display_mode_request)==56,"display mode request ABI");
 _Static_assert(sizeof(struct gpud_display_setting_reply)==13064,"display mode setting reply ABI");
+_Static_assert(sizeof(struct gpud_display_buffer_layout)==72,"buffer layout ABI");
+_Static_assert(offsetof(struct gpud_display_buffer_layout,modifier)==16,"buffer layout modifier");
+_Static_assert(offsetof(struct gpud_display_buffer_layout,offsets)==24,"buffer layout offsets");
+_Static_assert(offsetof(struct gpud_display_buffer_layout,pitches)==56,"buffer layout pitches");
+_Static_assert(GPUD_DISPLAY_CAP_LAYOUTS==1024,"layouts capability");
+_Static_assert(GPUD_DISPLAY_STATE_MATRIX_MASK==7U<<GPUD_DISPLAY_STATE_MATRIX_SHIFT &&
+    GPUD_DISPLAY_STATE_MATRIX_BT601==1U<<GPUD_DISPLAY_STATE_MATRIX_SHIFT &&
+    GPUD_DISPLAY_STATE_MATRIX_BT709==2U<<GPUD_DISPLAY_STATE_MATRIX_SHIFT &&
+    GPUD_DISPLAY_STATE_MATRIX_BT2020==3U<<GPUD_DISPLAY_STATE_MATRIX_SHIFT &&
+    GPUD_DISPLAY_STATE_RANGE_FULL==0x80U,"plane colour bits");

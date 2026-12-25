@@ -29,6 +29,8 @@ int gpud_display_retired(unsigned long long);
 void gpud_display_backend_stats(struct gpud_display_stats *);
 
 int gpud_surface_lookup(unsigned int port, struct gpud_surface *surface);
+int gpud_surface_describe(unsigned int port, struct gpud_surface *surface, struct gpud_surface_layout *layout);
+int gpud_surface_ycbcr(unsigned int fourcc);
 unsigned int gpud_surface_kernel_handle(void *handle);
 
 int gpud_display_available(void);
@@ -46,4 +48,7 @@ int gpud_display_service_start(void);
 int gpud_display_service_step(void);
 int gpud_display_service_stop(void);
 int gpud_display_service_owns(void);
+int gpud_display_restarting(void);
+int gpud_native_display_kept(void);
+void gpud_native_display_shown(int shown);
 #endif

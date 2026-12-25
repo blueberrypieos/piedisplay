@@ -1,3 +1,25 @@
+piedisplay (8) blueberry-pie-os; urgency=medium
+
+  * Accept display buffers with up to three planes, plane offsets and format
+    modifiers when the display driver can show them. HELLO reports this as
+    GPUD_DISPLAY_CAP_LAYOUTS.
+  * Add the matrix and range of Y'CbCr buffers to the plane flags of ATOMIC.
+  * Refuse a buffer on a plane that does not list its format and modifier.
+  * Add gpud_surface_layout for display drivers. The driver ABI is version 1,
+    minor 2. Drivers with minor 1 work as before.
+  * Leave the display job of the build machine alone when installed into an
+    image root.
+  * Ask up to three more times on a Raspberry Pi when the kernel answers
+    NotReady instead of giving the display back after a session. If that does
+    not help, end the service once, so that launchd starts it again and the
+    desktop can come back. In the first minute after its start the service
+    goes on without a display instead.
+  * Keep the text console in graphics mode while a session shows its pictures
+    on a Raspberry Pi. Keys typed on the desktop or the login screen also
+    reached the login prompt of the text console.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 22 Dec 2026 23:00:00 +0000
+
 piedisplay (7) blueberry-pie-os; urgency=medium
 
   * Add pie-gpuctl gpu memory. Root can set how much GPU memory all programs

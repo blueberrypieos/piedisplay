@@ -2,6 +2,7 @@
 /* Copyright (c) 2026 The Blueberry Pie OS Authors */
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CFNumber.h>
+#include <IOSurface/IOSurfacePIE.h>
 #include <IOSurface/IOSurfaceUserClientABI.h>
 #include <mach/mach_vm.h>
 #include "gpud_display_backend.h"
@@ -67,7 +68,9 @@ int gpud_gpu_set_dma_mask(unsigned long long mask)
 }
 static uint64_t next_address = 1ULL << 44;
 static io_connect_t connection, display_connection;
-static int native_release_error;
+static int console_may_show=1;
+static __thread int console_presenting;
+static int native_release_error,native_kept,native_shown=1;
 static PIEGfxInfo role_infos[2];
 static int gpu_registers_live;
 static pthread_rwlock_t register_access=PTHREAD_RWLOCK_INITIALIZER;
@@ -167,6 +170,7 @@ int gpud_process_check(void)
 }
 static int regions_init_role(io_connect_t,const PIEGfxInfo *);
 static void regions_abort_role(unsigned int);
+static int withdraw_native_client(void);
 static int close_native_client(io_connect_t);
 static void merge_info(void)
 {
@@ -225,7 +229,7 @@ static int connect_type(unsigned int client_type)
         return 78;
     }
     *slot=client; role_infos[client_type==kPIEGfxGPUClient]=info; merge_info();
-    if (client_type==kPIEGfxDisplayClient) native_release_error=0;
+    if (client_type==kPIEGfxDisplayClient) { native_release_error=native_kept=0; native_shown=1; console_may_show=1; }
     if (client_type==kPIEGfxGPUClient) {
         PIEGfxTarget target;
         if (gpud_target(active_gpu_target(),&target)) __atomic_store_n(&gpu_dma_mask,target.dmaAddressMask,__ATOMIC_RELEASE);
@@ -245,7 +249,7 @@ static int connect_type(unsigned int client_type)
     fprintf(stderr,"pie-gpud: native role=%u targets=%u regions=%u interrupts=%u\n",client_type,info.targetCount,info.regionCount,info.interruptCount);
     if (!regions_init_role(client,&info)) return 0;
     regions_abort_role(expected);
-    if (client_type==kPIEGfxDisplayClient) close_native_client(client);
+    if (client_type==kPIEGfxDisplayClient) withdraw_native_client();
     else { gpud_device_untrack(client); IOServiceClose(client); }
     *slot=0;
     memset(&role_infos[client_type==kPIEGfxGPUClient],0,sizeof(info)); merge_info();
@@ -1043,9 +1047,31 @@ static void native_memory_closed(int error)
     walk_end(&walk);
     pthread_mutex_unlock(&memory_lock);
 }
+static kern_return_t release_display_again(kern_return_t result)
+{
+    unsigned int soc=role_infos[0].soc;
+    if ((soc!=kPIEGfxSoCBCM2711 && soc!=kPIEGfxSoCBCM2712) || !native_shown) return result;
+    for (unsigned int tries=1;tries<=3 && result==kIOReturnNotReady;tries++) {
+        gpud_sleep_us(20000);
+        io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching(kPIEGfxControllerClass));
+        if (!service) return result;
+        io_connect_t again=0;
+        kern_return_t opened=IOServiceOpen(service,mach_task_self(),kPIEGfxDisplayClient,&again);
+        IOObjectRelease(service);
+        if (opened) {
+            fprintf(stderr,"pie-gpud: console not restored; try %u open result=%#x\n",tries,opened);
+            continue;
+        }
+        result=IOConnectCallScalarMethod(again,kPIEGfxReleaseDisplay,NULL,0,NULL,NULL);
+        IOServiceClose(again);
+        fprintf(stderr,"pie-gpud: console not restored; try %u ReleaseDisplay result=%#x\n",tries,result);
+    }
+    native_kept=result==kIOReturnNotReady;
+    return result;
+}
 static int close_native_client(io_connect_t client)
 {
-    kern_return_t result=IOConnectCallScalarMethod(client,kPIEGfxReleaseDisplay,NULL,0,NULL,NULL);
+    kern_return_t result=release_display_again(IOConnectCallScalarMethod(client,kPIEGfxReleaseDisplay,NULL,0,NULL,NULL));
     switch ((uint32_t)result) {
     case KERN_SUCCESS: native_release_error=0; break;
     case kIOReturnNoMemory: native_release_error=-ENOMEM; break;
@@ -1061,6 +1087,8 @@ static int close_native_client(io_connect_t client)
     return native_release_error;
 }
 int gpud_native_display_result(void) { return native_release_error; }
+int gpud_native_display_kept(void) { return native_kept; }
+void gpud_native_display_shown(int shown) { native_shown=shown; }
 static int retry_surface_unmaps(void)
 {
     pthread_mutex_lock(&memory_lock);
@@ -1090,12 +1118,19 @@ int gpud_disconnect(void)
     memset(role_infos,0,sizeof(role_infos)); memset(&device_info,0,sizeof(device_info));
     return error;
 }
+static int withdraw_native_client(void)
+{
+    pthread_mutex_lock(&scanout_lock);
+    io_connect_t client=display_connection;
+    display_connection=0;
+    pthread_mutex_unlock(&scanout_lock);
+    return close_native_client(client);
+}
 int gpud_native_display_release(void)
 {
     if (!display_connection) return native_release_error;
     gpud_irq_stop_role(GPUD_DEVICE_DISPLAY);
-    int error=close_native_client(display_connection);
-    display_connection=0;
+    int error=withdraw_native_client();
     gpud_display_extended_target(NULL);
     regions_abort_role(kPIEGfxRoleDisplay);
     memset(&role_infos[0],0,sizeof(role_infos[0])); merge_info();
@@ -1490,6 +1525,7 @@ static void trace_release_refusal(const PIEGfxMemoryInfo *info)
         return;
     }
     pthread_mutex_lock(&scanout_lock);
+    if (!display_connection) goto done;
     bool gen6 = device_info.soc == kPIEGfxSoCBCM2712;
     uint32_t version = 0, list_words = kHVS5ListWords;
     PIEGfxRegisterValues values;
@@ -1758,6 +1794,7 @@ int gpud_console_shown(void)
     pthread_mutex_lock(&scanout_lock);
     PIEGfxConsoleSnapshotInfo snapshot = {0};
     size_t size = sizeof(snapshot);
+    console_may_show = 1;
     kern_return_t error = IOConnectCallStructMethod(display_connection, kPIEGfxConsoleShown, NULL, 0, &snapshot, &size);
     fprintf(stderr, "pie-gpud: ConsoleShown result=%#x expected=0 channels=%u words=%u\n", error, snapshot.channelCount, snapshot.wordCount);
     pthread_mutex_unlock(&scanout_lock);
@@ -1771,11 +1808,14 @@ int gpud_console_shown(void)
     gpud_retire_buffers();
     return 0;
 }
+void gpud_console_present(int presenting) { console_presenting = presenting; }
 void gpud_console_hidden(void)
 {
     pthread_mutex_lock(&scanout_lock);
+    if (console_presenting && !console_may_show) { pthread_mutex_unlock(&scanout_lock); return; }
     kern_return_t error = IOConnectCallStructMethod(display_connection, kPIEGfxConsoleHidden, NULL, 0, NULL, NULL);
     fprintf(stderr, "pie-gpud: ConsoleHidden result=%#x expected=0\n", error);
+    if (!error) console_may_show = 0;
     if (error && error!=kIOReturnNotReady) __atomic_add_fetch(&memory_errors, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&scanout_lock);
 }
@@ -1799,30 +1839,72 @@ int gpud_set_graphics(int graphics)
     fprintf(stderr, "pie-gpud: SetGraphics value=%llu result=%#x expected=0\n", value, error);
     return error ? -EIO : 0;
 }
-int gpud_surface_lookup(unsigned int port, struct gpud_surface *surface)
+static const IOSurfacePIEFormat *surface_format(uint32_t pixel_format)
+{
+    if (pixel_format == 0x41523234U) pixel_format = 0x42475241U;
+    if (pixel_format == 0x52473136U) pixel_format = 0x4C353635U;
+    return IOSurfacePIEFormatForPixelFormat(pixel_format);
+}
+int gpud_surface_ycbcr(unsigned int fourcc)
+{
+    const IOSurfacePIEFormat *f = IOSurfacePIEFormatForDRMFormat(fourcc);
+    return f && f->subsampling != kIOSurfaceSubsamplingNone;
+}
+static int surface_plane(const IOSurfaceABIGeometry *g, const IOSurfacePIEFormat *f, unsigned int index,
+    struct gpud_surface_layout *layout)
+{
+    const IOSurfacePIEPlaneFormat *p = &f->planes[index];
+    const IOSurfaceABIPlane plane = f->planeCount ? g->planes[index] : (IOSurfaceABIPlane){ .offset = g->offset,
+        .width = g->width, .height = g->height, .bytesPerRow = g->bytesPerRow, .bytesPerElement = g->bytesPerElement,
+        .elementWidth = g->elementWidth, .elementHeight = g->elementHeight };
+    uint64_t width = ((uint64_t)g->width + (1U << p->widthShift) - 1) >> p->widthShift;
+    uint64_t height = ((uint64_t)g->height + (1U << p->heightShift) - 1) >> p->heightShift;
+    uint64_t row = (width + p->elementWidth - 1) / p->elementWidth * p->bytesPerElement;
+    uint64_t rows = (height + p->elementHeight - 1) / p->elementHeight;
+    if (plane.width != width || plane.height != height || plane.bytesPerElement != p->bytesPerElement ||
+        plane.elementWidth != p->elementWidth || plane.elementHeight != p->elementHeight ||
+        plane.bytesPerRow < row || (!g->modifier && plane.bytesPerRow % 64) ||
+        plane.offset % 4096 || (!index && plane.offset) || plane.offset > g->allocSize ||
+        plane.bytesPerRow * rows > g->allocSize - plane.offset) return -EINVAL;
+    layout->offsets[index] = plane.offset;
+    layout->pitches[index] = plane.bytesPerRow;
+    return 0;
+}
+int gpud_surface_describe(unsigned int port, struct gpud_surface *surface, struct gpud_surface_layout *layout)
 {
     *surface = (struct gpud_surface){0};
+    *layout = (struct gpud_surface_layout){0};
     IOSurfaceABIInfo info;
     int error=surface_hold(port,&info);
     if (error) return error;
     surface_drop(info.id);
     const IOSurfaceABIGeometry *g=&info.geometry;
-    uint64_t width=g->width, height=g->height, pitch=g->bytesPerRow, length=g->allocSize;
-    uint32_t format=g->pixelFormat;
-    unsigned int rgb565=format==0x4C353635U || format==0x52473136U;
-    unsigned int bpe=rgb565?2:4;
-    if (g->modifier || g->planeCount || g->offset || g->bytesPerElement != bpe ||
-        g->elementWidth != 1 || g->elementHeight != 1 ||
-        (!rgb565 && format != 0x58523234U && format != 0x41523234U && format != 0x42475241U) || !width || !height || width > 16384 || height > 16384 ||
-        pitch < width * bpe || pitch > UINT32_MAX || pitch % 64 ||
-        pitch * height > kPIEGfxClientMemoryLimit ||
-        length < ((pitch * height + 16383) & ~16383ULL) || length % 16384 || length > kPIEGfxClientMemoryLimit) error = -EINVAL;
-    if (!error) *surface = (struct gpud_surface){ .length = length,
-        .width = (unsigned int)width, .height = (unsigned int)height, .pitch = (unsigned int)pitch,
-        .format = format == 0x41523234U || format == 0x42475241U ? 0x34325241U : rgb565 ? 0x36314752U : 0x34325258U, .identity = info.id };
-    if (error) fprintf(stderr, "pie-gpud: rejected surface width=%llu height=%llu pitch=%llu format=%#x modifier=%#llx bytes=%llu expected linear XR24, AR24, BGRA, L565 or RG16, modifier=0, offset=0, pitch aligned=64, bytes at least rounded pitch*height\n",
-        (unsigned long long)width, (unsigned long long)height, (unsigned long long)pitch, format, (unsigned long long)g->modifier, (unsigned long long)length);
-    return error;
+    const IOSurfacePIEFormat *f=surface_format(g->pixelFormat);
+    struct gpud_surface_layout found = { .modifier = g->modifier, .plane_count = f && f->planeCount ? f->planeCount : 1 };
+    if (!f || g->planeCount != f->planeCount || !g->width || !g->height || g->width > 16384 || g->height > 16384 ||
+        !g->allocSize || g->allocSize % 16384 || g->allocSize > kPIEGfxClientMemoryLimit) error = -EINVAL;
+    for (unsigned int i = 0; !error && i < found.plane_count; i++) error = surface_plane(g, f, i, &found);
+    if (error) {
+        fprintf(stderr, "pie-gpud: rejected surface width=%u height=%u pitch=%u format=%#x planes=%u modifier=%#llx bytes=%llu expected a known format, its plane sizes, first plane at 0, plane offsets aligned=4096, linear pitches aligned=64, bytes at least each plane's end\n",
+            g->width, g->height, g->planeCount ? g->planes[0].bytesPerRow : g->bytesPerRow, g->pixelFormat, g->planeCount,
+            (unsigned long long)g->modifier, (unsigned long long)g->allocSize);
+        return error;
+    }
+    *surface = (struct gpud_surface){ .length = g->allocSize, .width = g->width, .height = g->height,
+        .pitch = found.pitches[0], .format = f->drmFormat, .identity = info.id };
+    *layout = found;
+    return 0;
+}
+int gpud_surface_lookup(unsigned int port, struct gpud_surface *surface)
+{
+    struct gpud_surface_layout layout;
+    return gpud_surface_describe(port, surface, &layout);
+}
+int gpud_surface_layout(unsigned int port, struct gpud_surface_layout *layout)
+{
+    if (!gpud_display_surface_layout(port, layout)) return 0;
+    struct gpud_surface surface;
+    return gpud_surface_describe(port, &surface, layout);
 }
 int gpud_surface_pin(unsigned int port, struct gpud_surface *surface)
 {

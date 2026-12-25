@@ -48,6 +48,15 @@ struct gpud_surface {
     unsigned int width, height, pitch, format, identity;
     void *handle;
 };
+/* modifier is a DRM format modifier, zero for linear. Offsets are in bytes
+ * from gpud_surface.bus. The first plane is at offset 0. plane_count is 1 to
+ * 3, and 1 for a surface without planes. Unused offsets and pitches are zero.
+ */
+struct gpud_surface_layout {
+    unsigned long long modifier, offsets[4];
+    unsigned int pitches[4];
+    unsigned int plane_count, reserved;
+};
 struct gpud_timeline_point {
     unsigned int port;
     unsigned long long value;
@@ -196,13 +205,18 @@ int gpud_platform_display_handoff(void);
 
 /* Display and console. gpud_display_memory reads the display pool figures.
  * gpud_surface_pin pins a client surface by its port. Free it with
- * gpud_platform_memory_free. gpud_console_canvas returns the retained
+ * gpud_platform_memory_free. gpud_surface_layout reads the memory layout of a
+ * surface by its port. It takes a port in state->ports during check and
+ * commit, and a port that gpud_surface_pin accepts. Call it on the thread
+ * that runs the display ops. It needs driver minor 2. gpud_surface.pitch is
+ * the pitch of the first plane. gpud_console_canvas returns the retained
  * console canvas of the given size, or with GPUD_CONSOLE_LIVE the live
  * console at any size. gpud_console_set_shown reports whether the console
  * is on screen.
  */
 void gpud_display_memory(struct gpud_display_memory *memory);
 int gpud_surface_pin(unsigned int port, struct gpud_surface *surface);
+int gpud_surface_layout(unsigned int port, struct gpud_surface_layout *layout);
 int gpud_console_canvas(unsigned int width, unsigned int height, unsigned int flags,
     struct gpud_framebuffer *fb, unsigned long long *bus);
 int gpud_console_set_shown(int shown);

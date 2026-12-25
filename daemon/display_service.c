@@ -117,7 +117,8 @@ static unsigned int validate(const struct gpud_display_request *r)
         for (unsigned int i=0;i<a->plane_count;i++) {
             const struct gpud_display_atomic_plane *p=&a->planes[i];
             if (!p->plane_id || !p->buffer || !p->src_w || !p->src_h || !p->dst_w || !p->dst_h ||
-                p->alpha>65535 || (p->flags&~GPUD_DISPLAY_STATE_DIRECT) ||
+                p->alpha>65535 || (p->flags&~(GPUD_DISPLAY_STATE_DIRECT|GPUD_DISPLAY_STATE_MATRIX_MASK|GPUD_DISPLAY_STATE_RANGE_FULL)) ||
+                (p->flags&GPUD_DISPLAY_STATE_MATRIX_MASK)>GPUD_DISPLAY_STATE_MATRIX_BT2020 ||
                 (!!p->acquire_value != !!r->ports[GPUD_DISPLAY_ACQUIRE_PORT+i].name)) return GPUD_DISPLAY_EINVAL;
             for (unsigned int j=0;j<i;j++) if (p->plane_id==a->planes[j].plane_id) return GPUD_DISPLAY_EINVAL;
         }
@@ -230,6 +231,13 @@ static void drain_deaths(void)
     while (gpud_death_take(GPUD_LOOP_DISPLAY,&port,&kind))
         if (port==session_port && kind==GPUD_DEATH_NO_SENDERS) take_back(GPUD_DISPLAY_CLIENT_DIED);
 }
+static int abandoned(void)
+{
+    mach_port_status_t status;
+    mach_msg_type_number_t count=MACH_PORT_RECEIVE_STATUS_COUNT;
+    return session_port && !mach_port_get_attributes(mach_task_self(),session_port,MACH_PORT_RECEIVE_STATUS,
+        (mach_port_info_t)&status,&count) && !status.mps_srights;
+}
 static void incoming_request(void *context,void *message,const void *identity)
 {
     (void)context;
@@ -277,7 +285,8 @@ static void incoming_request(void *context,void *message,const void *identity)
     switch (r->opcode) {
     case GPUD_DISPLAY_HELLO: break;
     case GPUD_DISPLAY_AUTHORIZE:
-        error=authorize(r->data.authorize.pid);
+        if (abandoned()) take_back(GPUD_DISPLAY_CLIENT_DIED);
+        error=r->data.authorize.pid && gpud_display_restarting()?-EBUSY:authorize(r->data.authorize.pid);
         break;
     case GPUD_DISPLAY_ACQUIRE:
         if (!admin && (!authorized_pid || audit->val[5]!=authorized_pid ||

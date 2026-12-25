@@ -66,6 +66,7 @@ _gpud_platform_thread_start
 _gpud_platform_unmap_phys
 _gpud_platform_uptime_ns
 _gpud_should_stop
+_gpud_surface_layout
 _gpud_surface_pin
 _gpud_threads_drain
 _gpud_timelines_create_gpu

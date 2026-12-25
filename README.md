@@ -117,6 +117,19 @@ regular file owned by root and not writable by group or others.
     gpu-memory-program = 512M
     display-mode HDMI-A-1 = 1280x720@60
 
+## Surface formats and layouts
+
+A client imports an IOSurface with its size, DRM format, format modifier and
+the offset and pitch of each plane. pie-gpud checks these against the surface
+and the format table of IOSurface.framework. Each display plane lists the
+pairs of format and modifier it can show. pie-gpud refuses other buffers.
+
+`GPUD_DISPLAY_CAP_LAYOUTS` in the reply to `HELLO` means that the display
+driver takes buffers with several planes and format modifiers. For a Y'CbCr
+buffer the client sets the matrix and the range in the flags of the plane in
+`ATOMIC`. The matrix is BT.601, BT.709 or BT.2020, and the default is BT.709
+with limited range. The built-in backends show linear buffers with one plane.
+
 ## Drivers
 
 pie-gpud loads display and GPU drivers from
@@ -151,6 +164,14 @@ a run without drivers that lasts 60 seconds. piedisplay has a dpkg trigger on
 `/usr/lib/pie-gpud/drivers`. It clears the count, and restarts pie-gpud
 when PIEGfx is loaded.
 
+When a session ends, PIEGfx checks that the console is back before it gives
+the display up. On a Raspberry Pi with the console still on screen, pie-gpud
+asks up to three more times when that check fails, that is when PIEGfx answers
+NotReady. If the last answer is still NotReady, pie-gpud ends and launchd
+starts it again. Programs that use the GPU lose their connection then. In the
+first minute, while the start is still counted, pie-gpud does not end this
+way. It goes on without a display, and the GPU service stays.
+
 `pie-gpud driver list` prints each bundle with its driver name, roles and
 priority, and whether it loads. It opens no device and needs no lock.
 `pie-gpud driver NAME COMMAND` hands a command to the driver named NAME. It
@@ -163,7 +184,10 @@ daemon's own signal handling and interrupt queue.
 
 `pie/gpud_driver.h` defines the driver table. `pie/gpud_platform.h`
 declares the calls a driver may make into pie-gpud. Only those symbols
-are exported. piedisplay-dev ships both headers and the link stub. A
+are exported. A display driver that sets minor version 2 gets buffers with
+several planes and reads their layout with `gpud_surface_layout`. Drivers
+with a smaller minor version get linear buffers with one plane.
+piedisplay-dev ships both headers and the link stub. A
 driver package depends on `pie-gpud-driver-abi-1`, which piedisplay
 provides.
 

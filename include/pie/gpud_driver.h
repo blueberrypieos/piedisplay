@@ -39,7 +39,12 @@
  * GPUD_DRIVER_GPU_MINOR. Minor 1: gpud_timelines_ready returns a negative
  * error for a failed input. The job then does not run, and the driver calls
  * gpud_timelines_fail for it. The driver also calls gpud_timelines_fail for
- * every job that faulted, failed to submit or was cancelled.
+ * every job that faulted, failed to submit or was cancelled. Minor 2 adds
+ * gpud_surface_layout and the GPUD_DISPLAY_STATE_MATRIX and RANGE_FULL bits
+ * in the flags of a plane state. A display driver with minor 2 reads both.
+ * pie-gpud then reports GPUD_DISPLAY_CAP_LAYOUTS and accepts buffers with
+ * several planes or a format modifier. A driver with a smaller minor gets
+ * linear buffers with one plane and no colour bits.
  *
  * name is required. Every other field of struct gpud_driver may be NULL or
  * 0, which selects the built-in behaviour. A group that is set is not empty.
@@ -201,7 +206,9 @@
  * else it needs. pie-gpud exits with the result of command. A
  * result above 255 exits with 255, and a negative result exits with 1.
  *
- * Displays. pie-gpud passes the client surfaces of the planes in
+ * Displays. planes lists the format pairs that each plane can show. pie-gpud
+ * passes a buffer to check and commit only on a plane that lists its format
+ * and modifier. pie-gpud passes the client surfaces of the planes in
  * state->surfaces. When a state is enabled and allows a modeset, pie-gpud
  * offers a HUD in state->hud: two surface ports, their size and the front
  * index. Otherwise hud is NULL. check returns a negative error or one of:
@@ -262,8 +269,9 @@ extern "C" {
 #endif
 
 #define GPUD_DRIVER_ABI_VERSION 1U
-#define GPUD_DRIVER_ABI_MINOR 1U
+#define GPUD_DRIVER_ABI_MINOR 2U
 #define GPUD_DRIVER_GPU_MINOR 1U
+#define GPUD_DRIVER_LAYOUT_MINOR 2U
 #define GPUD_DRIVER_DIRECTORY "/usr/lib/pie-gpud/drivers"
 #define GPUD_DRIVER_CONSOLE_PENDING 1
 #define GPUD_DRIVER_DISPLAY_CAPS GPUD_DISPLAY_CAP_HOTPLUG

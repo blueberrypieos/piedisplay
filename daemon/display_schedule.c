@@ -15,7 +15,7 @@
 struct buffer {
     struct gpud_surface surface;
     struct gpud_display_buffer_layout layout;
-    unsigned int id, port, client, queued, submitted, screen, retiring, busy;
+    unsigned int id, port, client, queued, submitted, screen, retiring, busy, ycbcr;
     uint64_t used;
 };
 struct job {
@@ -132,15 +132,49 @@ static unsigned int retiring_free(void)
     for (unsigned int i=0;i<GPUD_DISPLAY_MAX_OUTPUTS;i++) pending+=outputs[i].pending.stage!=0;
     return free_slots>pending;
 }
+static int same_layout(const struct gpud_display_buffer_layout *l,const struct gpud_surface_layout *s)
+{
+    if (l->plane_count!=s->plane_count || l->modifier!=s->modifier) return 0;
+    for (unsigned int i=0;i<4;i++) if (l->offsets[i]!=s->offsets[i] || l->pitches[i]!=s->pitches[i]) return 0;
+    return 1;
+}
+static int format_offered(unsigned int plane,uint32_t fourcc,uint64_t modifier)
+{
+    struct gpud_display_plane planes[GPUD_DISPLAY_MAX_PLANES];
+    unsigned int total=0,first=0;
+    do {
+        int error=gpud_display_planes(first,planes,&total);
+        if (error) return error;
+        for (unsigned int i=0;i<GPUD_DISPLAY_MAX_PLANES && first+i<total;i++) {
+            const struct gpud_display_plane *p=&planes[i];
+            if (plane?p->id!=plane:!!(p->flags&GPUD_DISPLAY_PLANE_RESERVED)) continue;
+            for (unsigned int f=0;f<p->format_count && f<GPUD_DISPLAY_MAX_FORMATS;f++)
+                if (p->formats[f].fourcc==fourcc && p->formats[f].modifier==modifier) return 0;
+        }
+        first+=GPUD_DISPLAY_MAX_PLANES;
+    } while (first<total);
+    return -EINVAL;
+}
+static int rejected_surface(const struct gpud_display_buffer_layout *l)
+{
+    static unsigned int reports;
+    if (reports<8) {
+        reports++;
+        fprintf(stderr,"pie-gpud: rejected surface width=%u height=%u format=%#x planes=%u modifier=%#llx\n",
+            l->width,l->height,l->fourcc,l->plane_count,(unsigned long long)l->modifier);
+    }
+    return -EINVAL;
+}
 int gpud_display_import(unsigned int port,const struct gpud_display_buffer_layout *l,unsigned int *id,unsigned long long *length)
 {
-    if (l->plane_count!=1 || l->modifier || l->offsets[0] || l->offsets[1] || l->offsets[2] || l->offsets[3] ||
-        l->pitches[1] || l->pitches[2] || l->pitches[3]) return -EINVAL;
-    struct gpud_surface info;
-    int error=gpud_surface_lookup(port,&info);
+    int error=format_offered(0,l->fourcc,l->modifier);
+    if (error) return error==-EINVAL?rejected_surface(l):error;
+    if ((l->plane_count!=1 || l->modifier) && !(gpud_display_capabilities()&GPUD_DISPLAY_CAP_LAYOUTS)) return rejected_surface(l);
+    struct gpud_surface info; struct gpud_surface_layout found;
+    error=gpud_surface_describe(port,&info,&found);
     if (error) return error;
-    if (info.width!=l->width || info.height!=l->height || info.format!=l->fourcc || info.pitch!=l->pitches[0] ||
-        (uint64_t)info.pitch*info.height>info.length || info.length>GPUD_DISPLAY_BUFFER_BYTES) return -EINVAL;
+    if (info.width!=l->width || info.height!=l->height || info.format!=l->fourcc || !same_layout(l,&found) ||
+        info.length>GPUD_DISPLAY_BUFFER_BYTES) return rejected_surface(l);
     while (bytes>GPUD_DISPLAY_BUFFER_BYTES-info.length) {
         struct buffer *oldest=NULL;
         for (unsigned int i=0;i<GPUD_DISPLAY_MAX_BUFFERS;i++) {
@@ -155,13 +189,24 @@ int gpud_display_import(unsigned int port,const struct gpud_display_buffer_layou
     error=gpud_display_port_retain(port);
     if (error) { if (info.handle) gpud_surface_release(info.handle); return error; }
     unsigned int value=++next_id; if (!value) value=++next_id;
-    *b=(struct buffer){.surface=info,.layout=*l,.id=value,.port=port,.client=1,.used=++age};
+    *b=(struct buffer){.surface=info,.layout=*l,.id=value,.port=port,.client=1,.used=++age,
+        .ycbcr=(unsigned int)gpud_surface_ycbcr(l->fourcc)};
     bytes+=info.length; *id=value; *length=info.length; return 0;
 }
 void gpud_display_schedule_epoch(unsigned long long epoch) { next_id=(unsigned int)(epoch/1000U); }
 int gpud_display_surface(unsigned int port,struct gpud_surface *out)
 {
     for (unsigned int i=0;i<GPUD_DISPLAY_MAX_BUFFERS;i++) if (buffers[i].port==port) { *out=buffers[i].surface; return 0; }
+    return -ENOENT;
+}
+int gpud_display_surface_layout(unsigned int port,struct gpud_surface_layout *out)
+{
+    for (unsigned int i=0;i<GPUD_DISPLAY_MAX_BUFFERS;i++) if (port && buffers[i].port==port) {
+        const struct gpud_display_buffer_layout *l=&buffers[i].layout;
+        *out=(struct gpud_surface_layout){.modifier=l->modifier,.plane_count=l->plane_count};
+        memcpy(out->offsets,l->offsets,sizeof(out->offsets)); memcpy(out->pitches,l->pitches,sizeof(out->pitches));
+        return 0;
+    }
     return -ENOENT;
 }
 int gpud_display_buffer_release(unsigned int id)
@@ -231,6 +276,10 @@ int gpud_display_atomic(const struct gpud_display_request *r)
         if (!b) return -ENOENT;
         if (p->src_x>b->surface.width || p->src_w>b->surface.width-p->src_x || p->src_y>b->surface.height ||
             p->src_h>b->surface.height-p->src_y) return -EINVAL;
+        int offered=format_offered(p->plane_id,b->layout.fourcc,b->layout.modifier);
+        if (offered) return offered;
+        if ((p->flags&(GPUD_DISPLAY_STATE_MATRIX_MASK|GPUD_DISPLAY_STATE_RANGE_FULL)) &&
+            (!b->ycbcr || !(gpud_display_capabilities()&GPUD_DISPLAY_CAP_LAYOUTS))) return -EINVAL;
         job.buffers[i]=b; job.ports[i]=b->port; job.surfaces[i]=b->surface;
         job.states[i]=(struct gpud_display_plane_state){.plane_id=p->plane_id,.output_id=a->output_id,
             .format=b->surface.format,
