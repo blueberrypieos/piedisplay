@@ -38,7 +38,9 @@ int gpud_job_loaded(void);
 #define GPUD_RUN_NO_GPU 2U
 #define GPUD_PIEGFX_WAIT_MS 10000U
 #define GPUD_PIEGFX_POLL_MS 20U
+#define GPUD_PIEGFX_ABSENT_POLL_MS 2000U
 int gpud_piegfx_wait(unsigned int ms);
+int gpud_piegfx_wait_absent(void);
 int gpud_run(unsigned int disabled,unsigned long long started_ns);
 #define GPUD_GPU_MAINTENANCE_SPACING_NS 250000000ULL
 int gpud_v3d_power_configure(unsigned int soc);

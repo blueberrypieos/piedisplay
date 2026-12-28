@@ -122,3 +122,15 @@ void gpud_rkvop_apply(struct pie_vop2_io *io, const struct gpud_rkvop_plan *plan
     for (unsigned int i = 0; i < plan->count; i++)
         io->write(io->context, plan->writes[i].offset, plan->writes[i].value);
 }
+int gpud_rkvop_latched(struct pie_vop2_io *io, const struct gpud_rkvop_plan *plan)
+{
+    for (unsigned int i = 0; i < plan->count; i++) {
+        uint32_t offset = plan->writes[i].offset, mask;
+        if (offset == PIE_VOP2_PORT_SEL || offset == PIE_VOP2_LAYER_SEL ||
+            offset == PIE_VOP2_ESMART0 + 0x14 || offset == PIE_VOP2_SMART0 + 0x14) mask = UINT32_MAX;
+        else if (offset == PIE_VOP2_ESMART0 + 0x10 || offset == PIE_VOP2_SMART0 + 0x10) mask = 1;
+        else continue;
+        if ((io->read(io->context, offset) ^ plan->writes[i].value) & mask) return 0;
+    }
+    return 1;
+}

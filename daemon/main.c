@@ -24,10 +24,18 @@ static int connect_services(unsigned int disabled,unsigned int service_mode,unsi
         fprintf(stderr,"pie-gpud: stopped while waiting for PIEGfx\n");
         return -1;
     }
-    if (!published) fprintf(stderr,"pie-gpud: PIEGfx not published after waited_ms=%u\n",GPUD_PIEGFX_WAIT_MS);
+    if (!published) {
+        fprintf(stderr,"pie-gpud: PIEGfx not published after waited_ms=%u; waiting until it is loaded\n",GPUD_PIEGFX_WAIT_MS);
+        if (gpud_piegfx_wait_absent()<0) {
+            fprintf(stderr,"pie-gpud: stopped while waiting for PIEGfx\n");
+            return -1;
+        }
+        fprintf(stderr,"pie-gpud: PIEGfx is loaded now; exiting for service restart\n");
+        return 75;
+    }
     int display_status=disabled&GPUD_RUN_NO_DISPLAY?0:gpud_connect();
     int gpu_status=drivers?gpud_connect_gpu():0;
-    int gpu_missing=drivers?gpu_status==69:!published || display_status==69;
+    int gpu_missing=drivers?gpu_status==69:display_status==69;
     if (service_mode && (display_status==75 || gpu_status==75)) {
         fprintf(stderr,"pie-gpud: PIEGfx device busy display=%d gpu=%d; exiting for service restart\n",display_status,gpu_status);
         return 75;

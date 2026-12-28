@@ -26,4 +26,5 @@ int gpud_rkvop_mode(const PIEGfxBootMode *, struct gpud_display_mode *);
 int gpud_rkvop_plan(struct pie_vop2_io *, const struct gpud_display_mode *,
     const struct gpud_rkvop_image *, struct gpud_rkvop_plan *);
 void gpud_rkvop_apply(struct pie_vop2_io *, const struct gpud_rkvop_plan *);
+int gpud_rkvop_latched(struct pie_vop2_io *, const struct gpud_rkvop_plan *);
 #endif

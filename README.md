@@ -178,7 +178,8 @@ priority, and whether it loads. It opens no device and needs no lock.
 takes the lock `/var/run/pie-gpud/lock`, which `pie-gpud run` also holds.
 It exits with 75 when the lock is held or the pie-gpud job is loaded.
 `pie-gpud run` waits up to 30 seconds for the lock, then exits for launchd
-to start it again. It does the same when PIEGfx reports a device busy.
+to start it again. It does the same when PIEGfx reports a device busy. On a
+machine where PIEGfx is not loaded, it waits until it is.
 `pie-gpud selftest-shutdown` and `pie-gpud selftest-queue` test the
 daemon's own signal handling and interrupt queue.
 

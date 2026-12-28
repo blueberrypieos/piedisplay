@@ -269,19 +269,32 @@ int gpud_connect(void)
     return error;
 }
 int gpud_connect_gpu(void) { return connect_type(kPIEGfxGPUClient); }
+static int piegfx_published(void)
+{
+    io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching(kPIEGfxControllerClass));
+    if (!service) return 0;
+    IOObjectRelease(service);
+    return 1;
+}
 int gpud_piegfx_wait(unsigned int ms)
 {
     for (unsigned int waited=0;;waited+=GPUD_PIEGFX_POLL_MS) {
         if (gpud_should_stop()) return -1;
-        io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching(kPIEGfxControllerClass));
-        if (service) {
-            IOObjectRelease(service);
+        if (piegfx_published()) {
             if (waited) fprintf(stderr,"pie-gpud: PIEGfx published after waited_ms=%u\n",waited);
             return 1;
         }
         if (waited>=ms) return 0;
         nanosleep(&(struct timespec){.tv_nsec=(long)GPUD_PIEGFX_POLL_MS*1000000L},NULL);
     }
+}
+int gpud_piegfx_wait_absent(void)
+{
+    while (!gpud_should_stop()) {
+        if (piegfx_published()) return 1;
+        nanosleep(&(struct timespec){.tv_sec=GPUD_PIEGFX_ABSENT_POLL_MS/1000U},NULL);
+    }
+    return -1;
 }
 
 void gpud_display_memory(struct gpud_display_memory *memory)
