@@ -49,6 +49,8 @@ unsigned int gpud_scheduling_errors(void);
 int gpud_platform_v3d_power(unsigned int operation, unsigned int *state);
 int gpud_platform_mali_power(unsigned int operation, unsigned int *state);
 int gpud_platform_mali_suspend(void);
+int gpud_platform_adreno_power(unsigned int operation, unsigned int *state);
+unsigned int gpud_memory_kernel_handle(void *memory);
 int gpud_v3d_stay_powered(void);
 unsigned long long gpud_gpu_resume_reset_count(void);
 void gpud_gpu_resume_scope(unsigned int active);

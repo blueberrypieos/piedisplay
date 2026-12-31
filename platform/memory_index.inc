@@ -174,7 +174,7 @@ static inline void memory_held(struct memory *m,int held)
 {
     if (m->gpu_held==held) return;
     m->gpu_held=held;
-    if (m->info.target!=kPIEGfxTargetMali && m->info.target!=kPIEGfxTargetV3D) return;
+    if (m->info.target!=kPIEGfxTargetMali && m->info.target!=kPIEGfxTargetV3D && m->info.target!=kPIEGfxTargetAdreno) return;
     if (held) { held_objects++; held_bytes+=m->info.length; }
     else { held_objects--; held_bytes-=m->info.length; }
 }

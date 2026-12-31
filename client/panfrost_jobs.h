@@ -5,16 +5,18 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#define PANFROST_WRITE_CHAIN_BYTES 128U
-static inline int panfrost_write_chain(uint32_t *words,size_t bytes,uint64_t chain,uint64_t destination,uint32_t first,uint32_t second)
+static inline int panfrost_write_chain(uint32_t product,uint32_t *words,size_t bytes,uint64_t chain,uint64_t destination,uint32_t first,uint32_t second)
 {
-    if (!words || bytes<PANFROST_WRITE_CHAIN_BYTES || !chain || (chain&63) ||
-        chain>UINT64_MAX-PANFROST_WRITE_CHAIN_BYTES || !destination || (destination&3) || destination>UINT64_MAX-12) return 0;
-    memset(words,0,PANFROST_WRITE_CHAIN_BYTES);
+    unsigned int wide=(product>>12)<9;
+    unsigned int stride=wide?64U:128U;
+    unsigned int length=2U*stride;
+    if (!words || bytes<length || !chain || (chain&(stride-1)) ||
+        chain>UINT64_MAX-length || !destination || (destination&3) || destination>UINT64_MAX-12) return 0;
+    memset(words,0,length);
     for (unsigned int i=0;i<2;i++) {
-        uint32_t *job=words+i*16;
-        uint64_t next=i?0:chain+64,address=destination+i*4;
-        job[4]=((i+1)<<16)|(2U<<1)|1;
+        uint32_t *job=words+i*(stride/sizeof(*words));
+        uint64_t next=i?0:chain+stride,address=destination+i*4;
+        job[4]=((i+1)<<16)|(2U<<1)|wide;
         job[5]=i;
         job[6]=(uint32_t)next; job[7]=(uint32_t)(next>>32);
         job[8]=(uint32_t)address; job[9]=(uint32_t)(address>>32);

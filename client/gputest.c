@@ -214,6 +214,7 @@ static void print_stats(const char *label,const struct gpud_gpu_stats *s)
         (unsigned long long)s->sessions,(unsigned long long)s->bos,(unsigned long long)s->jobs,(unsigned long long)s->ptes,
         (unsigned long long)s->buffers,(unsigned long long)s->imports,(unsigned long long)s->bytes,(unsigned long long)s->resets,s->power_state,s->soc,(unsigned long long)s->timeline_refs);
 }
+static uint32_t panfrost_product;
 static bool open_session(void)
 {
     if (!backend_info()) return false;
@@ -228,6 +229,7 @@ static bool open_session(void)
         c=(struct gpud_gpu_call){.opcode=GPUD_GPU_PANFROST_GET_PARAM};
         if (!rpc(&c,0,&r,0)) return false;
         printf("gputest: pid=%d session=%llu Panfrost product=%#llx\n",getpid(),(unsigned long long)session,(unsigned long long)r.args.param.value);
+        panfrost_product=(uint32_t)r.args.param.value;
         return check("Panfrost product",r.args.param.value!=0,"product=%#llx expected nonzero",(unsigned long long)r.args.param.value);
     }
     uint64_t ident1,ident3;
@@ -396,7 +398,7 @@ static bool panfrost_prepare(struct bo *code,struct bo *destination,uint32_t off
 {
     if (!check("Panfrost destination range",offset<=destination->size && 12<=destination->size-offset && !(offset&3),
         "offset=%u bytes=%u expected aligned range",offset,destination->size)) return false;
-    if (!check("Panfrost job chain",panfrost_write_chain((uint32_t *)code->map,code->size,code->offset,
+    if (!check("Panfrost job chain",panfrost_write_chain(panfrost_product,(uint32_t *)code->map,code->size,code->offset,
         (uint64_t)destination->offset+offset,first,second),"chain=%#x destination=%#x offset=%u",code->offset,destination->offset,offset)) return false;
     return bo_unlock(code) && bo_unlock(destination);
 }

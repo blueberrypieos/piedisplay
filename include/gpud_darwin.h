@@ -21,6 +21,8 @@ int gpud_target(unsigned int,PIEGfxTarget *);
 int gpud_target_available(unsigned int);
 void gpud_display_extended_target(const PIEGfxTarget *);
 int gpud_gpu_mappings(unsigned int);
+int gpud_gpu_interrupts_wait(void);
+void gpud_adreno_kept_off(void);
 void gpud_gpu_registers_transition(int active);
 const PIEGfxInfo *gpud_device_info(void);
 unsigned long long gpud_gpu_reset_count(void);

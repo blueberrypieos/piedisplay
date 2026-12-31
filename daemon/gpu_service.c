@@ -122,7 +122,8 @@ static void stats(struct gpud_gpu_stats *s)
     unsigned int state=0;
     unsigned int target=gpud_gpu_info()->target;
     int error=hardware_error?hardware_error:target==kPIEGfxTargetMali?gpud_platform_mali_power(3,&state):
-        target==kPIEGfxTargetV3D?gpud_platform_v3d_power(3,&state):-ENODEV;
+        target==kPIEGfxTargetV3D?gpud_platform_v3d_power(3,&state):
+        target==kPIEGfxTargetAdreno?gpud_platform_adreno_power(3,&state):-ENODEV;
     s->power_state=error?kPIEGfxUnknown:state;
     s->resets=gpud_gpu_reset_count();
     s->soc=gpud_device_info()->soc;
@@ -244,6 +245,8 @@ static void poll_clients(void)
 {
     int fault=gpud_gpu_device_error()?:gpud_device_error(GPUD_DEVICE_GPU);
     if (fault) hardware_error=fault;
+    else if (!hardware_error && gpud_gpu_info()->target==kPIEGfxTargetAdreno && !gpud_target_available(kPIEGfxTargetAdreno))
+        hardware_error=-ENODEV;
     gpud_timelines_poll();
     for (unsigned int i=0;i<GPUD_GPU_MAX_SESSIONS;i++) {
         struct client *c=&clients[i];

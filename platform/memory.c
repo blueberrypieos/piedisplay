@@ -48,7 +48,8 @@ void gpud_io_timing_reset(void) { memset(&io_timing, 0, sizeof(io_timing)); }
 void gpud_io_timing_get(struct gpud_io_timing *timing) { *timing = io_timing; }
 #define GPUD_GPU_DMA_MASK_DEFAULT ((1ULL<<30)-1)
 static unsigned long long gpu_dma_mask=GPUD_GPU_DMA_MASK_DEFAULT;
-static int gpu_target(unsigned int target) { return target==kPIEGfxTargetV3D || target==kPIEGfxTargetMali; }
+static int gpu_target(unsigned int target) { return target==kPIEGfxTargetV3D || target==kPIEGfxTargetMali || target==kPIEGfxTargetAdreno; }
+static int private_tables(unsigned int target) { return target==kPIEGfxTargetMali || target==kPIEGfxTargetAdreno; }
 static unsigned int gpu_active=GPUD_GPU_TARGET_NONE;
 static int dma_measured;
 static unsigned int active_gpu_target(void) { return __atomic_load_n(&gpu_active,__ATOMIC_ACQUIRE); }
@@ -99,7 +100,7 @@ io_connect_t gpud_connection_for_target(unsigned int target)
 const PIEGfxInfo *gpud_role_info(unsigned int role)
 { return &role_infos[role==kPIEGfxGPUClient]; }
 static pthread_mutex_t target_lock=PTHREAD_MUTEX_INITIALIZER;
-static PIEGfxTarget extended_target;
+static PIEGfxTarget extended_target, adreno_target;
 void gpud_display_extended_target(const PIEGfxTarget *target)
 {
     pthread_mutex_lock(&target_lock);
@@ -111,7 +112,8 @@ int gpud_target(unsigned int device,PIEGfxTarget *out)
 {
     const PIEGfxTarget *found=NULL;
     pthread_mutex_lock(&target_lock);
-    if (device>=kPIEGfxTargetCount) found=extended_target.roles && extended_target.device==device?&extended_target:NULL;
+    if (device==kPIEGfxTargetAdreno) found=adreno_target.roles?&adreno_target:NULL;
+    else if (device>=kPIEGfxTargetCount) found=extended_target.roles && extended_target.device==device?&extended_target:NULL;
     else for (unsigned int i=0;i<device_info.targetCount && !found;i++)
         if (device_info.targets[i].device==device) found=&device_info.targets[i];
     if (found && out) *out=*found;
@@ -127,6 +129,7 @@ int gpud_target_available(unsigned int device)
 static unsigned int display_target(void)
 {
     return gpud_target_available(kPIEGfxTargetDE33)?kPIEGfxTargetDE33:
+        gpud_target_available(kPIEGfxTargetOVL)?kPIEGfxTargetOVL:
         gpud_target_available(kPIEGfxTargetVOP2)?kPIEGfxTargetVOP2:kPIEGfxTargetHVS;
 }
 const PIEGfxInfo *gpud_device_info(void) { return &device_info; }
@@ -199,6 +202,62 @@ static void negotiate_mali_spaces(io_connect_t client)
     fprintf(stderr,"pie-gpud: Mali per-address-space release=%d suspend step=%d result=%#x granted=%#llx\n",
         enabled,valid && (granted&kPIEGfxExtensionGPUSuspend)!=0,error,granted);
 }
+static int adreno_read(io_connect_t client,PIEGfxTarget *out)
+{
+    PIEGfxInfoExtended info={0}; size_t size=sizeof(info);
+    kern_return_t error=IOConnectCallStructMethod(client,kPIEGfxGetInfoExtended,NULL,0,&info,&size);
+    if (error || size!=sizeof(info) || info.version!=kPIEGfxInfoExtendedVersion || info.size!=size ||
+        info.soc!=kPIEGfxSoCSM8250 || !(info.extensions&kPIEGfxExtensionAdreno) ||
+        info.targetCount>kPIEGfxExtendedTargetCount) return -EIO;
+    const PIEGfxTarget *found=NULL;
+    for (unsigned int i=0;i<info.targetCount;i++) {
+        const PIEGfxTarget *target=&info.targets[i];
+        if (target->device!=kPIEGfxTargetAdreno) continue;
+        if (found || target->roles!=kPIEGfxRoleGPU || !target->dmaAddressMask || target->coherency>kPIEGfxCoherent) return -EIO;
+        found=target;
+    }
+    if (!found) return -ENODEV;
+    *out=*found;
+    return 0;
+}
+static void adreno_set(const PIEGfxTarget *target)
+{
+    pthread_mutex_lock(&target_lock);
+    adreno_target=*target;
+    pthread_mutex_unlock(&target_lock);
+}
+void gpud_adreno_kept_off(void)
+{
+    pthread_mutex_lock(&target_lock);
+    if (adreno_target.roles) {
+        adreno_target=(PIEGfxTarget){0};
+        fprintf(stderr,"pie-gpud: Adreno kept off until restart. Continuing without a GPU.\n");
+    }
+    pthread_mutex_unlock(&target_lock);
+}
+static void adreno_check_node(const PIEGfxRegion *region)
+{
+    if (region->regIndex || strcmp(region->compatible,"qcom,adreno")) return;
+    io_registry_entry_t node=IORegistryEntryFromPath(kIOMainPortDefault,region->nodePath);
+    if (!node) return;
+    CFTypeRef kept=IORegistryEntryCreateCFProperty(node,CFSTR("pie,adreno-kept-off"),kCFAllocatorDefault,0);
+    IOObjectRelease(node);
+    if (kept) {
+        CFRelease(kept);
+        gpud_adreno_kept_off();
+    }
+}
+static void negotiate_adreno(io_connect_t client)
+{
+    uint64_t wanted=kPIEGfxExtensionAdreno,granted=0;
+    uint32_t count=1;
+    PIEGfxTarget target={0};
+    kern_return_t error=IOConnectCallScalarMethod(client,kPIEGfxNegotiateExtensions,&wanted,1,&granted,&count);
+    int status=error || count!=1 || granted!=wanted?-ENODEV:adreno_read(client,&target);
+    if (!status) adreno_set(&target);
+    fprintf(stderr,"pie-gpud: Adreno target status=%d result=%#x granted=%#llx flags=%#x mask=%#llx\n",
+        status,error,granted,target.flags,target.dmaAddressMask);
+}
 static int connect_type(unsigned int client_type)
 {
     if (gpud_device_error(client_type==kPIEGfxGPUClient?GPUD_DEVICE_GPU:GPUD_DEVICE_DISPLAY)) return 78;
@@ -232,6 +291,7 @@ static int connect_type(unsigned int client_type)
     if (client_type==kPIEGfxDisplayClient) { native_release_error=native_kept=0; native_shown=1; console_may_show=1; }
     if (client_type==kPIEGfxGPUClient) {
         PIEGfxTarget target;
+        if (info.soc==kPIEGfxSoCSM8250) negotiate_adreno(client);
         if (gpud_target(active_gpu_target(),&target)) __atomic_store_n(&gpu_dma_mask,target.dmaAddressMask,__ATOMIC_RELEASE);
         __atomic_store_n(&dma_measured,0,__ATOMIC_RELEASE);
         if (gpud_target(kPIEGfxTargetMali,NULL)) negotiate_mali_spaces(client);
@@ -252,6 +312,7 @@ static int connect_type(unsigned int client_type)
     if (client_type==kPIEGfxDisplayClient) withdraw_native_client();
     else { gpud_device_untrack(client); IOServiceClose(client); }
     *slot=0;
+    if (client_type==kPIEGfxGPUClient) adreno_set(&(PIEGfxTarget){0});
     memset(&role_infos[client_type==kPIEGfxGPUClient],0,sizeof(info)); merge_info();
     return 78;
 }
@@ -527,6 +588,19 @@ static void surface_cpu_end(struct memory *m)
 int gpud_gpu_measure_dma(void)
 {
     if (__atomic_load_n(&dma_measured,__ATOMIC_ACQUIRE)) return 0;
+    if (active_gpu_target()==kPIEGfxTargetAdreno) {
+        PIEGfxTarget target;
+        int error=adreno_read(connection,&target);
+        if (error) return error;
+        unsigned int ready=kPIEGfxTargetAvailable|kPIEGfxTargetRetirementReady;
+        if ((target.flags&ready)!=ready) return -ENODEV;
+        error=gpud_gpu_set_dma_mask(target.dmaAddressMask);
+        if (!error) {
+            adreno_set(&target);
+            __atomic_store_n(&dma_measured,1,__ATOMIC_RELEASE);
+        }
+        return error;
+    }
     PIEGfxInfo info={0}; size_t size=sizeof(info);
     if (IOConnectCallStructMethod(connection,kPIEGfxGetInfo,NULL,0,&info,&size) || size!=sizeof(info) ||
         info.version!=kPIEGfxABIVersion || info.size!=size || info.targetCount>kPIEGfxTargetCount) return -EIO;
@@ -591,7 +665,7 @@ static struct memory *allocate_device_buffer_owned(size_t length, uint64_t bus_m
         free(m); if (retired) retired(context);
         errno=charged==-ENOSPC?ENOSPC:ENOMEM; return NULL;
     }
-    m->retired=retired; m->retired_context=context; m->retired_owner=gpud_thread_owner(); m->gpu_exposed=retired!=NULL || target==kPIEGfxTargetMali;
+    m->retired=retired; m->retired_context=context; m->retired_owner=gpud_thread_owner(); m->gpu_exposed=retired!=NULL || private_tables(target);
     unsigned int contiguous=!scattered;
     PIEGfxAllocateBufferRequest request = { length, target,
         (contiguous?kPIEGfxBufferContiguous:0) | (cached ? kPIEGfxBufferCached : kPIEGfxBufferWriteCombined) };
@@ -715,6 +789,7 @@ void *gpud_gpu_alloc(unsigned long size,uint64_t mask,unsigned int flags,struct 
     *va=m->va;
     return m;
 }
+unsigned int gpud_memory_kernel_handle(void *memory) { return ((struct memory *)memory)->info.handle; }
 int gpud_gpu_account_charge(struct gpud_gpu_account *account,void *handle)
 {
     struct memory *m=handle;
@@ -825,13 +900,14 @@ void *gpud_platform_map_phys(uint64_t address, unsigned long length, void **hand
         if (!(m->info.handle || m->kind == 1) || !length || offset >= m->length || length > m->length - offset)
             goto out;
         if (gpu_region(m)) {
-            if (!gpu_registers_live || gpud_gpu_device_error()) goto out;
+            int later=!gpu_registers_live && active_gpu_target()==kPIEGfxTargetAdreno;
+            if ((!gpu_registers_live && !later) || gpud_gpu_device_error()) goto out;
             if (!m->va) {
                 void *va=mmap(NULL,(m->length+16383)&~16383ULL,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
                 if (va==MAP_FAILED) goto out;
                 memory_va(m,va);
             }
-            if (gpu_map_region(m)) {
+            if (!later && gpu_map_region(m)) {
                 if (!m->mapping_live && !m->maps) { munmap(m->va,(m->length+16383)&~16383ULL); memory_va(m,NULL); }
                 goto out;
             }
@@ -1124,10 +1200,13 @@ int gpud_disconnect(void)
     gpud_irq_stop(); gpud_region_counts(); gpud_regions_fini();
     int error=gpud_native_display_release();
     mali_spaces_set(0);
+    if (connection && gpud_shutdown_adreno_powered())
+        fprintf(stderr,"pie-gpud: the Adreno still has power at the end of the service; PIEGfx keeps it off until the system restarts\n");
     if (connection) { gpud_device_untrack(connection); IOServiceClose(connection); }
     gpud_bootfb_stop();
     if (surface_client && !retry_surface_unmaps()) { IOServiceClose(surface_client); surface_client=0; }
     connection=display_connection=0;
+    adreno_set(&(PIEGfxTarget){0});
     memset(role_infos,0,sizeof(role_infos)); memset(&device_info,0,sizeof(device_info));
     return error;
 }
@@ -1177,6 +1256,7 @@ static int regions_init_role(io_connect_t client,const PIEGfxInfo *info)
             !memchr(region->nodePath,0,sizeof(region->nodePath)) || !memchr(region->compatible,0,sizeof(region->compatible))) {
             free(m); return -1;
         }
+        if (roles==kPIEGfxRoleGPU && info->soc==kPIEGfxSoCSM8250) adreno_check_node(region);
         seen[region->index]=1;
         m->kind=1; m->length=region->length;
         if (register_memory(m)) { free(m); return -1; }
@@ -1245,6 +1325,14 @@ int gpud_gpu_mappings(unsigned int powered)
     gpu_registers_live=powered && !error;
     pthread_mutex_unlock(&memory_lock); pthread_mutex_unlock(&mapping_lock);
     pthread_rwlock_unlock(&register_access); return error;
+}
+int gpud_gpu_interrupts_wait(void)
+{
+    if (gpud_gpu_active_target()!=kPIEGfxTargetAdreno) return 0;
+    pthread_mutex_lock(&memory_lock);
+    int wait=!gpu_registers_live;
+    pthread_mutex_unlock(&memory_lock);
+    return wait;
 }
 void gpud_gpu_registers_transition(int active)
 {
@@ -1520,7 +1608,7 @@ static void trace_release_refusal(const PIEGfxMemoryInfo *info)
         if (m->kind != 1 || m->region.regIndex) continue;
         if (!region.length && strstr(m->region.compatible, "-hvs")) region = m->region;
         if (!owner[0] && gpu_target(info->target) &&
-            strstr(m->region.compatible, info->target == kPIEGfxTargetMali ? "mali" : "v3d"))
+            strstr(m->region.compatible, info->target == kPIEGfxTargetMali ? "mali" : info->target == kPIEGfxTargetAdreno ? "adreno" : "v3d"))
             strlcpy(owner, m->region.nodePath, sizeof(owner));
     }
     if (!gpu_target(info->target)) strlcpy(owner, region.nodePath, sizeof(owner));
@@ -2051,7 +2139,7 @@ int gpud_gpu_memory_import_dma(unsigned int port, struct gpud_gpu_memory *memory
     if (!m) { surface_drop(info.id); return -ENOMEM; }
     if (gpud_gpu_device_charge(length)) { surface_drop(info.id); free(m); return -ENOSPC; }
     m->accounted=length;
-    m->gpu_exposed=active_gpu_target()==kPIEGfxTargetMali;
+    m->gpu_exposed=private_tables(active_gpu_target());
     m->kind = 3;
     m->identity=info.id;
     m->surface_pool=!!(info.flags&kIOSurfaceABIInfoDisplayPool);

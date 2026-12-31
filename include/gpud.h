@@ -30,7 +30,12 @@ unsigned int gpud_release_refusals(void);
 unsigned int gpud_release_display_refusals(void);
 void gpud_release_totals(unsigned long long *freed, unsigned long long *batches, unsigned long long *held, unsigned long long *slow);
 void gpud_interrupt_stats(void);
+#define GPUD_SHUTDOWN_SECONDS 5
+#define GPUD_SHUTDOWN_ADRENO_SECONDS 15
 int gpud_shutdown_install(void);
+void gpud_shutdown_log(void);
+void gpud_shutdown_adreno(int powered);
+int gpud_shutdown_adreno_powered(void);
 int gpud_selftest_shutdown(void);
 int gpud_selftest_queue(void);
 int gpud_job_loaded(void);

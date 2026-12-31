@@ -40,7 +40,7 @@ struct interrupt {
     void *argument;
     const void *owner;
     unsigned int running;
-    int enabled, power_saved, gpu;
+    int enabled, power_saved, power_taken, gpu;
     uint64_t accept_after, stale;
     uint64_t samples, sum, minimum, maximum, observed, at_least_1ms;
     uint64_t dequeue_max, lock_max, handler_max, ack_max, masked_max;
@@ -156,6 +156,20 @@ void *gpud_platform_irq_attach(const char *path, int source, void (*fn)(void *),
 static int interrupt_enable(struct interrupt *line)
 {
     pthread_mutex_lock(&line->control_lock);
+    if (line->gpu && gpud_gpu_interrupts_wait()) {
+        pthread_mutex_lock(&irq_lock);
+        line->power_saved = 1;
+        pthread_mutex_unlock(&irq_lock);
+        int wait = gpud_gpu_interrupts_wait();
+        pthread_mutex_lock(&irq_lock);
+        if (!wait && line->power_saved) line->power_saved = 0;
+        else wait = 1;
+        pthread_mutex_unlock(&irq_lock);
+        if (wait) {
+            pthread_mutex_unlock(&line->control_lock);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&irq_lock);
     line->enabled = 1;
     pthread_mutex_unlock(&irq_lock);
@@ -179,7 +193,16 @@ static int interrupt_disable(struct interrupt *line)
     pthread_mutex_unlock(&line->control_lock);
     return error ? -EIO : 0;
 }
-void gpud_platform_irq_disable(void *handle) { (void)interrupt_disable(handle); }
+void gpud_platform_irq_disable(void *handle)
+{
+    struct interrupt *line = handle;
+    if (line->gpu && gpud_gpu_interrupts_wait()) {
+        pthread_mutex_lock(&irq_lock);
+        line->power_saved = 0;
+        pthread_mutex_unlock(&irq_lock);
+    }
+    (void)interrupt_disable(line);
+}
 void gpud_platform_irq_sync(void *handle)
 {
     struct interrupt *line = handle;
@@ -686,7 +709,7 @@ static int gpu_interrupts_resume(int resume)
         struct interrupt *line = &interrupts[i];
         if (!line->gpu) continue;
         pthread_mutex_lock(&irq_lock);
-        int enable = resume && line->power_saved && line->handler;
+        int enable = line->power_taken = resume && line->power_saved && line->handler;
         if (resume || !line->handler) line->power_saved = 0;
         pthread_mutex_unlock(&irq_lock);
         if (enable && interrupt_enable(line)) status = -EIO;
@@ -694,6 +717,13 @@ static int gpu_interrupts_resume(int resume)
     if (status) for (unsigned int i=0;i<interrupt_count;i++)
         if (interrupts[i].gpu) interrupt_disable(&interrupts[i]);
     return status;
+}
+static void gpu_interrupts_again(void)
+{
+    pthread_mutex_lock(&irq_lock);
+    for (unsigned int i=0;i<interrupt_count;i++)
+        if (interrupts[i].gpu && interrupts[i].power_taken && interrupts[i].handler) interrupts[i].power_saved=1;
+    pthread_mutex_unlock(&irq_lock);
 }
 static int firmware_clock_write(unsigned int selector,unsigned int clock,uint64_t value,unsigned int *state)
 {
@@ -879,23 +909,45 @@ int gpud_gpu_suspend_ack(unsigned long long sequence,int refused)
         sequence,refused,error);
     return error?-EIO:0;
 }
-static int mali_power_cancelled(unsigned int operation)
+static int power_cancelled(unsigned int operation)
 {
     return operation==GPUD_POWER_ON && (gpud_should_stop() || gpud_gpu_service_stopping());
 }
-int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
+enum { ADRENO_UNPROVED, ADRENO_OFF, ADRENO_KEPT_OFF };
+static int adreno_power_undo(unsigned int *state,int status)
+{
+    uint64_t power=kPIEGfxUnknown;
+    uint32_t count=1;
+    int drained=gpu_interrupts_suspend();
+    gpud_gpu_mappings(0);
+    kern_return_t error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPower,(uint64_t[]){kPIEGfxTargetAdreno,GPUD_POWER_OFF},2,NULL,NULL);
+    kern_return_t queried=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPowerState,(uint64_t[]){kPIEGfxTargetAdreno},1,&power,&count);
+    if (queried || count!=1) power=kPIEGfxUnknown;
+    if (state) *state=(unsigned int)power;
+    if (power==kPIEGfxOff) gpud_shutdown_adreno(0);
+    fprintf(stderr,"pie-gpud: Adreno power on failed status=%d; interrupts=%d power off result=%#x query=%#x state=%llu\n",
+        status,drained,error,queried,(unsigned long long)power);
+    if (drained || power!=kPIEGfxOff || (error && error!=kIOReturnNotPermitted)) return ADRENO_UNPROVED;
+    return error?ADRENO_KEPT_OFF:ADRENO_OFF;
+}
+static int adreno_given_back;
+static int tables_power(unsigned int target,const char *name,unsigned int operation,unsigned int *state)
 {
     if (state) *state=kPIEGfxUnknown;
     if (operation>3) return -EINVAL;
-    if (!gpud_target_available(kPIEGfxTargetMali)) return -ENODEV;
     int release=operation==1;
+    if (!gpud_target_available(target)) {
+        if (target!=kPIEGfxTargetAdreno || !release || !__atomic_load_n(&adreno_given_back,__ATOMIC_ACQUIRE)) return -ENODEV;
+        if (state) *state=kPIEGfxOff;
+        return 0;
+    }
     if (gpud_device_error(GPUD_DEVICE_GPU) && !release) return -EIO;
     int failed=gpud_device_error(GPUD_DEVICE_GPU)?-EIO:gpud_gpu_device_error();
     if (operation<3 && failed && !release) return failed;
     pthread_mutex_lock(&power_lock);
     failed=gpud_device_error(GPUD_DEVICE_GPU)?-EIO:gpud_gpu_device_error();
     if (operation<3 && failed && !release) { pthread_mutex_unlock(&power_lock); return failed; }
-    if (mali_power_cancelled(operation)) { pthread_mutex_unlock(&power_lock); return -ECANCELED; }
+    if (power_cancelled(operation)) { pthread_mutex_unlock(&power_lock); return -ECANCELED; }
     gpud_gpu_power_begin(operation);
     int status=operation==3?0:gpu_interrupts_suspend();
     int transition=!status && (operation==0 || operation==2);
@@ -903,23 +955,27 @@ int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
     kern_return_t error=0;
     if (!status && operation<3) {
         status=gpud_gpu_mappings(0);
-        if (!status) error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPower,(uint64_t[]){kPIEGfxTargetMali,operation},2,NULL,NULL);
+        if (!status && target==kPIEGfxTargetAdreno && operation==GPUD_POWER_ON) gpud_shutdown_adreno(1);
+        if (!status) error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPower,(uint64_t[]){target,operation},2,NULL,NULL);
         unsigned long long until=gpud_platform_uptime_ns()+GPUD_MALI_SUSPEND_WAIT_NS;
         unsigned int retries=0;
         while (!status && error==kIOReturnBusy && gpud_platform_uptime_ns()<until) {
-            if (mali_power_cancelled(operation)) break;
+            if (power_cancelled(operation)) break;
             gpud_sleep_us(10000);
-            if (mali_power_cancelled(operation)) break;
+            if (power_cancelled(operation)) break;
             retries++;
-            error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPower,(uint64_t[]){kPIEGfxTargetMali,operation},2,NULL,NULL);
+            error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPower,(uint64_t[]){target,operation},2,NULL,NULL);
         }
-        if (retries) fprintf(stderr,"pie-gpud: Mali power operation=%u busy retries=%u result=%#x\n",operation,retries,error);
+        if (retries) fprintf(stderr,"pie-gpud: %s power operation=%u busy retries=%u result=%#x\n",name,operation,retries,error);
     }
     uint64_t power=kPIEGfxUnknown;
     uint32_t count=1;
-    kern_return_t queried=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPowerState,(uint64_t[]){kPIEGfxTargetMali},1,&power,&count);
+    kern_return_t queried=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxGPUPowerState,(uint64_t[]){target},1,&power,&count);
     if (state) *state=(unsigned int)power;
-    if (!status && error) status=gpu_power_status(error);
+    if (target==kPIEGfxTargetAdreno && !queried && count==1 && power==kPIEGfxOff) gpud_shutdown_adreno(0);
+    int kept_off=target==kPIEGfxTargetAdreno && operation<3 && error==kIOReturnNotPermitted;
+    int proved=kept_off && !queried && count==1 && power==kPIEGfxOff;
+    if (!status && error && !(release && proved)) status=gpu_power_status(error);
     if (!status && (queried || count!=1 || power>kPIEGfxUnknown ||
         (operation<3 && power!=(operation==1?kPIEGfxOff:kPIEGfxOn)))) status=queried?gpu_power_status(queried):-EIO;
     if (operation==3 && !status && power==kPIEGfxUnknown) status=-ENODEV;
@@ -927,24 +983,129 @@ int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
     if (!status && operation==1) gpud_gpu_mmu_disabled();
     if (!status && (operation==0 || operation==2)) gpud_gpu_mmu_active();
     status=gpud_gpu_power_end(operation,status);
-    if (operation<3 && gpu_interrupts_resume(!status && operation!=1)) status=-EIO;
+    if (operation<3 && gpu_interrupts_resume(!status && operation!=1)) {
+        status=-EIO;
+        if (target==kPIEGfxTargetAdreno) gpu_interrupts_again();
+    }
+    int undone=0;
+    if (target==kPIEGfxTargetAdreno && operation==GPUD_POWER_ON && status && !kept_off) {
+        if (queried || count!=1 || power!=kPIEGfxOff) {
+            int undo=adreno_power_undo(state,status);
+            kept_off=proved=undo==ADRENO_KEPT_OFF;
+            undone=undo==ADRENO_OFF;
+        } else undone=error && error!=kIOReturnBusy;
+    }
     if (release && failed) {
-        fprintf(stderr,"pie-gpud: Mali released after a GPU failure result=%d\n",status);
+        fprintf(stderr,"pie-gpud: %s released after a GPU failure result=%d\n",name,status);
         status=failed;
     }
     int suspend_busy=operation==GPUD_POWER_ON && error==kIOReturnBusy && status==-EBUSY &&
         !queried && count==1 && power==kPIEGfxOff && !gpud_device_error(GPUD_DEVICE_GPU) &&
         !gpud_gpu_device_error() && !gpud_gpu_retirement_error() && !gpud_platform_io_status();
-    if (!suspend_busy) {
+    if (kept_off) {
+        gpud_adreno_kept_off();
+        if (!release) status=-ENODEV;
+    }
+    if (proved && !(release && status)) {
+        gpud_gpu_mmu_disabled();
+        if (!gpud_gpu_power_end(GPUD_POWER_OFF,0)) __atomic_store_n(&adreno_given_back,1,__ATOMIC_RELEASE);
+    } else if (undone && !gpud_gpu_retirement_error()) {
+        gpud_gpu_mmu_disabled();
+        gpud_gpu_power_end(GPUD_POWER_OFF,0);
+    } else if (!suspend_busy) {
         if (status==-EBUSY && (error==kIOReturnBusy || queried==kIOReturnBusy)) status=-EIO;
         status=gpu_power_failure(operation,status);
     }
     gpu_count_reset(operation,status);
-    if (operation<3) fprintf(stderr,"pie-gpud: Mali power operation=%u result=%#x query=%#x state=%llu count=%u status=%d\n",
-        operation,error,queried,power,count,status);
+    if (operation<3 && !kept_off) fprintf(stderr,"pie-gpud: %s power operation=%u result=%#x query=%#x state=%llu count=%u status=%d\n",
+        name,operation,error,queried,power,count,status);
     if (transition) gpud_gpu_registers_transition(0);
     pthread_mutex_unlock(&power_lock);
     return status;
+}
+int gpud_platform_mali_power(unsigned int operation,unsigned int *state)
+{ return tables_power(kPIEGfxTargetMali,"Mali",operation,state); }
+int gpud_platform_adreno_power(unsigned int operation,unsigned int *state)
+{
+    if (state) *state=kPIEGfxUnknown;
+    if (operation==GPUD_POWER_RESET) return -EOPNOTSUPP;
+    return tables_power(kPIEGfxTargetAdreno,"Adreno",operation,state);
+}
+
+static int adreno_status(kern_return_t error)
+{
+    switch (error) {
+    case kIOReturnSuccess: return 0;
+    case kIOReturnBadArgument: return -EINVAL;
+    case kIOReturnNotPermitted: return -EPERM;
+    case kIOReturnUnsupported: return -EOPNOTSUPP;
+    case kIOReturnNoMemory: return -ENOMEM;
+    case kIOReturnTimeout: return -ETIMEDOUT;
+    default: return -EIO;
+    }
+}
+static int adreno_ready(void)
+{
+    if (gpud_gpu_active_target()!=kPIEGfxTargetAdreno) return -ENODEV;
+    return gpud_device_error(GPUD_DEVICE_GPU)?-EIO:0;
+}
+int gpud_platform_gpu_table_set(unsigned int space,uint64_t table)
+{
+    int status=adreno_ready();
+    if (status) return status;
+    if (space>=GPUD_GPU_TABLE_COUNT) return -EINVAL;
+    kern_return_t error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxAdrenoTable,(uint64_t[]){space,table},2,NULL,NULL);
+    if (error) fprintf(stderr,"pie-gpud: Adreno table space=%u address=%#llx result=%#x expected=0\n",space,(unsigned long long)table,error);
+    return adreno_status(error);
+}
+int gpud_platform_gpu_table_flush(unsigned int space)
+{
+    int status=adreno_ready();
+    if (status) return status;
+    if (space>=GPUD_GPU_TABLE_COUNT) return -EINVAL;
+    kern_return_t error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxAdrenoFlush,(uint64_t[]){space},1,NULL,NULL);
+    if (error) fprintf(stderr,"pie-gpud: Adreno flush space=%u result=%#x expected=0\n",space,error);
+    return adreno_status(error);
+}
+int gpud_platform_gpu_hardware(struct gpud_gpu_hardware *hardware)
+{
+    if (!hardware) return -EINVAL;
+    memset(hardware,0,sizeof(*hardware));
+    int status=adreno_ready();
+    if (status) return status;
+    PIEGfxAdrenoState state={0}; size_t size=sizeof(state);
+    kern_return_t error=IOConnectCallStructMethod(gpud_connection(),kPIEGfxAdrenoGetState,NULL,0,&state,&size);
+    if (error) return adreno_status(error);
+    if (size!=sizeof(state) || state.version!=kPIEGfxABIVersion || state.size!=size || state.reserved ||
+        state.zap>kPIEGfxAdrenoZapFailed) return -EIO;
+    *hardware=(struct gpud_gpu_hardware){
+        .firmware=state.zap, .firmware_result=state.zapResult, .power_step=state.powerStep,
+        .fault_count=state.faultCount, .fault_source=state.faultSource, .fault_status=state.faultStatus,
+        .fault_syndrome=state.faultSyndrome, .fault_stream=state.faultStream,
+        .fault_address=state.faultAddress, .fault_table=state.faultTable };
+    return 0;
+}
+int gpud_platform_gpu_firmware(const void *image,unsigned long size)
+{
+    struct gpud_gpu_hardware before;
+    int status=gpud_platform_gpu_hardware(&before);
+    if (status) return status;
+    if (!image || !size || size>GPUD_GPU_FIRMWARE_LIMIT) return -EINVAL;
+    if (before.firmware!=GPUD_GPU_FIRMWARE_NONE) return before.firmware==GPUD_GPU_FIRMWARE_ACTIVE?0:-EPERM;
+    void *pixels;
+    void *buffer=gpud_gpu_alloc(size,gpud_gpu_dma_mask(),GPUD_GPU_ALLOC_CONTIGUOUS|GPUD_GPU_ALLOC_CACHED,NULL,&pixels);
+    if (!buffer) return -ENOMEM;
+    memcpy(pixels,image,size);
+    kern_return_t error=IOConnectCallScalarMethod(gpud_connection(),kPIEGfxAdrenoZap,
+        (uint64_t[]){gpud_memory_kernel_handle(buffer),size},2,NULL,NULL);
+    gpud_platform_memory_free(buffer);
+    struct gpud_gpu_hardware after;
+    int queried=gpud_platform_gpu_hardware(&after);
+    fprintf(stderr,"pie-gpud: Adreno zap shader result=%#x expected=0 state=%u expected=%u firmware_result=%d query=%d\n",
+        error,after.firmware,GPUD_GPU_FIRMWARE_ACTIVE,after.firmware_result,queried);
+    status=adreno_status(error);
+    if (!status) status=queried;
+    return !status && after.firmware!=GPUD_GPU_FIRMWARE_ACTIVE?-EIO:status;
 }
 
 static int clock_reply(unsigned int clock,unsigned int selector,PIEGfxClockInfo *info)
@@ -1019,7 +1180,16 @@ int gpud_platform_gpu_power(unsigned int operation,unsigned int *state)
         if (operation<=GPUD_POWER_QUERY) status=gpud_platform_mali_power(operation,state);
         else if (operation==GPUD_POWER_SUSPEND) return gpud_platform_mali_suspend();
         else return -EOPNOTSUPP;
+    } else if (target==kPIEGfxTargetAdreno) {
+        if (operation>GPUD_POWER_QUERY) return -EOPNOTSUPP;
+        status=gpud_platform_adreno_power(operation,state);
     } else return -ENODEV;
-    if (!status && operation==GPUD_POWER_ON) status=gpud_gpu_measure_dma();
+    if (!status && operation==GPUD_POWER_ON) {
+        status=gpud_gpu_measure_dma();
+        if (status && target==kPIEGfxTargetAdreno) {
+            int off=gpud_platform_adreno_power(GPUD_POWER_OFF,state);
+            fprintf(stderr,"pie-gpud: Adreno target check failed status=%d; power off status=%d\n",status,off);
+        }
+    }
     return status;
 }

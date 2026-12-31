@@ -8,29 +8,77 @@
 #include <unistd.h>
 #include "gpud.h"
 
-#define SHUTDOWN_SECONDS 5
-static volatile sig_atomic_t interrupted;
+static volatile sig_atomic_t interrupted, adreno_powered, granted, extended;
+static volatile unsigned long long began;
 _Static_assert(__atomic_always_lock_free(sizeof(interrupted), 0), "signal flag must be lock-free");
+_Static_assert(__atomic_always_lock_free(sizeof(began), 0), "stop time must be lock-free");
+
+static unsigned long long monotonic_ns(void)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time)) return 0;
+    return (unsigned long long)time.tv_sec * 1000000000ULL + time.tv_nsec;
+}
 
 static void stop_signal(int signal)
 {
     (void)signal;
     int saved_errno = errno;
-    if (!__atomic_exchange_n(&interrupted, 1, __ATOMIC_RELAXED))
-        alarm(SHUTDOWN_SECONDS);
+    if (!__atomic_exchange_n(&interrupted, 1, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&began, monotonic_ns(), __ATOMIC_SEQ_CST);
+        if (gpud_shutdown_adreno_powered()) __atomic_store_n(&granted, 1, __ATOMIC_SEQ_CST);
+        alarm(GPUD_SHUTDOWN_SECONDS);
+    }
     errno = saved_errno;
+}
+
+static unsigned int seconds_left(void)
+{
+    unsigned long long start = __atomic_load_n(&began, __ATOMIC_SEQ_CST), now = monotonic_ns();
+    unsigned long long passed = start && now > start ? now - start : 0;
+    unsigned long long limit = GPUD_SHUTDOWN_ADRENO_SECONDS * 1000000000ULL + 100000000ULL;
+    if (passed < GPUD_SHUTDOWN_SECONDS * 1000000000ULL) passed = GPUD_SHUTDOWN_SECONDS * 1000000000ULL;
+    return passed < limit ? (unsigned int)((limit - passed) / 1000000000ULL) : 0;
 }
 
 static void deadline_signal(int signal)
 {
     (void)signal;
+    int saved_errno = errno;
+    if (!extended && (gpud_shutdown_adreno_powered() || __atomic_load_n(&granted, __ATOMIC_SEQ_CST))) {
+        unsigned int left = seconds_left();
+        extended = 1;
+        __atomic_store_n(&granted, 1, __ATOMIC_SEQ_CST);
+        if (left) {
+            alarm(left);
+            errno = saved_errno;
+            return;
+        }
+    }
     kill(getpid(), SIGKILL);
     _exit(124);
 }
 
 int gpud_should_stop(void)
 {
-    return __atomic_load_n(&interrupted, __ATOMIC_RELAXED) != 0;
+    return __atomic_load_n(&interrupted, __ATOMIC_SEQ_CST) != 0;
+}
+
+void gpud_shutdown_adreno(int powered)
+{
+    __atomic_store_n(&adreno_powered, powered != 0, __ATOMIC_SEQ_CST);
+    if (powered && gpud_should_stop()) __atomic_store_n(&granted, 1, __ATOMIC_SEQ_CST);
+}
+
+void gpud_shutdown_log(void)
+{
+    if (gpud_should_stop() && __atomic_load_n(&granted, __ATOMIC_SEQ_CST))
+        fprintf(stderr, "pie-gpud: the stop had %d s because the Adreno had power\n", GPUD_SHUTDOWN_ADRENO_SECONDS);
+}
+
+int gpud_shutdown_adreno_powered(void)
+{
+    return __atomic_load_n(&adreno_powered, __ATOMIC_SEQ_CST);
 }
 
 int gpud_shutdown_install(void)
@@ -50,13 +98,6 @@ int gpud_shutdown_install(void)
     sigaddset(&signals, SIGTERM);
     sigaddset(&signals, SIGALRM);
     return sigprocmask(SIG_UNBLOCK, &signals, NULL);
-}
-
-static unsigned long long monotonic_ns(void)
-{
-    struct timespec time;
-    if (clock_gettime(CLOCK_MONOTONIC, &time)) return 0;
-    return (unsigned long long)time.tv_sec * 1000000000ULL + time.tv_nsec;
 }
 
 static int shutdown_test(int signal, int stalled)
@@ -124,7 +165,7 @@ static int shutdown_test(int signal, int stalled)
     fprintf(stderr, "pie-gpud: selftest-shutdown: %s signal=%d stalled=%d ready_bytes=%ld expected=1 ready=%d expected=%d send=%d expected=0 waited=%d expected=%d term_signal=%d expected=%d exit=%d expected=%d elapsed_ns=%llu minimum_ns=%llu maximum_ns=%llu repeated=%d expected=%d repeat_result=%d expected=0 deadline_seconds=%d\n",
         passed ? "PASS" : "FAIL", signal, stalled, (long)received, value, 'R', sent,
         waited, child, actual_signal, expected_signal, actual_exit, stalled ? -1 : 0,
-        elapsed, minimum, limit, repeated, stalled, repeat_result, SHUTDOWN_SECONDS);
+        elapsed, minimum, limit, repeated, stalled, repeat_result, GPUD_SHUTDOWN_SECONDS);
     return !passed;
 }
 

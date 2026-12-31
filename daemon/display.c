@@ -61,10 +61,10 @@ int gpud_display_start(void)
     error = gpud_sunxide_start();
     if (!error) {
         backend = &gpud_sunxide_display_ops; native_active=1; native_recovery=gpud_sunxide_recovery();
-        gpud_display_report("sunxide"); return 0;
+        gpud_display_report(backend->name); return 0;
     }
     if (error != -ENODEV) {
-        fprintf(stderr,"pie-gpud: sunxide refused before any display write result=%d; using Copy\n",error);
+        fprintf(stderr,"pie-gpud: %s refused before any display write result=%d. Using Copy\n",gpud_sunxide_display_ops.name,error);
         goto copy;
     }
     error = gpud_rkvop_start();

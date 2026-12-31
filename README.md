@@ -6,11 +6,13 @@ pie-gpud is the display and GPU daemon of PIE. It serves the Mach services
 pie-gpuctl and the launchd job
 `/System/Library/LaunchDaemons/com.blueberrypieos.system.gpud.plist`.
 
-The built-in display backends are rkvop for the RK3566 VOP2 planes, sunxide
-for the H700 DE33 planes, and the console copy display. A board that boots
-without a console has nothing to copy, so its display service stays
-unavailable until a driver provides a display. Without a driver, the GPU
-service reports the GPU unavailable.
+The built-in display backends include rkvop for RK3566 VOP2 and one
+backend for H700 DE33 and the MT8189 overlay unit. It reports sunxide on
+the RG40XX H and mtkovl on the MT8189. Both use the boot display mode.
+The MT8189 has a primary plane, two overlays and a plane for the HUD.
+
+The console copy display needs a console at boot. Without one, the
+display service waits for a driver to provide a display.
 
     pie-gpud run [--disable-display] [--disable-gpu]
     pie-gpud selftest-shutdown
@@ -21,8 +23,14 @@ Build and install:
 
     make O=OBJDIR PIE_SDK=SDKROOT DESTDIR=ROOT install
 
+Build with piegfx-dev 8 or later. Adreno on SM8250 and the MT8189
+overlay unit need piegfx 8. On other boards piegfx 4 or later works.
+Upgrade the two packages in either order on those boards.
+
 piedisplay-tests ships the test clients pie-gpud-displaytest,
-pie-gpud-gputest and gpud-planes, with their fixtures.
+pie-gpud-gputest and gpud-planes, with their fixtures. On Mali,
+pie-gpud-gputest reads the GPU product to select the job layout.
+Valhall jobs are 128 bytes apart. Earlier GPUs keep the 64-byte spacing.
 
 ## Display authorization
 
@@ -148,9 +156,21 @@ may come from different bundles, or from one. pie-gpud logs
 `gpu driver NAME loaded from PATH`, or `driver none` with the reason.
 Drivers that fill no role are not started.
 
-The display choice is sunxide, then rkvop, then the display driver's
-displays, then the console copy. The GPU driver names its GPU, the GPU
-capabilities and the PIEGfx target the GPU uses. Without a GPU driver the
+On SM8250 the GPU driver can use the Adreno target for power, page
+tables, the zap shader and fault reports. If PIEGfx keeps Adreno off
+after pie-gpud is killed during a job, the next service logs this once
+and runs without a GPU until the board restarts.
+
+A stop waits up to 5 seconds before pie-gpud kills itself. While the
+Adreno has power it waits up to 15 seconds, so that the driver can end a
+job that hangs. The time counts from the first signal. When the stop has
+ended, the log says that it had 15 seconds.
+The launchd job allows 20 seconds before launchd kills the service, also
+at a reboot. The key needs init 10; earlier versions ignore it.
+
+The display choice is sunxide or mtkovl, then rkvop, then the display
+driver's displays, then the console copy. The GPU driver names its GPU,
+its capabilities and the PIEGfx target it uses. Without a GPU driver the
 GPU service reports that no GPU is available. A driver that fails to start
 is stopped, and each of its roles falls back to the next accepting driver,
 or to running without one. pie-gpud counts each start that calls into a

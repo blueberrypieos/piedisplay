@@ -134,6 +134,7 @@ int gpud_run(unsigned int disabled,unsigned long long started_ns)
     int backend_stopped = gpud_display_stop();
     gpud_hud_fini();
     int shared_stopped=gpud_graphics_stop();
+    gpud_shutdown_log();
     gpud_phase("daemon.services.stop.end",disabled,error || gpu_stopped || display_stopped || backend_stopped || shared_stopped);
     int unclean=gpu_stopped || display_stopped || backend_stopped || shared_stopped ||
         gpud_memory_errors() || gpud_interrupt_errors() || gpud_scheduling_errors();

@@ -88,7 +88,8 @@ int main(int argc, char **argv)
         perror("pie-gpud: sigaction");
         return 1;
     }
-    fprintf(stderr, "pie-gpud: shutdown grace_seconds=5 deadline_action=SIGKILL repeated_signals_do_not_extend=1\n");
+    fprintf(stderr, "pie-gpud: shutdown grace_seconds=%d adreno_powered_grace_seconds=%d deadline_action=SIGKILL repeated_signals_do_not_extend=1\n",
+        GPUD_SHUTDOWN_SECONDS, GPUD_SHUTDOWN_ADRENO_SECONDS);
     if (gpud_trace_open()) return 1;
     unsigned int drivers=0;
     if (command) {

@@ -1,3 +1,16 @@
+piedisplay (10) blueberry-pie-os; urgency=medium
+
+  * Support the Adreno GPU on SM8250. Keep the service running without
+    a GPU when PIEGfx has kept it off after a process was killed.
+  * Wait up to 15 seconds at a stop while the Adreno has power, so that the
+    driver can end a job that hangs.
+  * Drive the MT8189 overlay unit and the H700 DE33 planes with one
+    display backend.
+  * Use the Valhall job layout in pie-gpud-gputest on newer Mali GPUs.
+    Keep the old layout on earlier GPUs.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 02:27:37 +0000
+
 piedisplay (9) blueberry-pie-os; urgency=medium
 
   * On a machine without a display that PIEGfx knows, such as a server,

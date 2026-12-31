@@ -92,6 +92,15 @@ struct gpud_clock_info {
 #define GPUD_CLOCK_STATE_ON 2U
 enum { GPUD_POWER_ON, GPUD_POWER_OFF, GPUD_POWER_RESET, GPUD_POWER_QUERY,
     GPUD_POWER_HOLD, GPUD_POWER_RELEASE, GPUD_POWER_SUSPEND };
+enum { GPUD_GPU_TABLE_DRIVER, GPUD_GPU_TABLE_CLIENT, GPUD_GPU_TABLE_GMU, GPUD_GPU_TABLE_COUNT };
+enum { GPUD_GPU_FIRMWARE_NONE, GPUD_GPU_FIRMWARE_ACTIVE, GPUD_GPU_FIRMWARE_REFUSED };
+#define GPUD_GPU_FIRMWARE_LIMIT 65536U
+struct gpud_gpu_hardware {
+    unsigned int firmware;
+    int firmware_result;
+    unsigned int power_step, fault_count, fault_source, fault_status, fault_syndrome, fault_stream;
+    unsigned long long fault_address, fault_table;
+};
 #define GPUD_THREAD_REALTIME 1U
 #define GPUD_CONSOLE_LIVE 1U
 #define GPUD_GPU_ALLOC_CONTIGUOUS 1U
@@ -183,9 +192,9 @@ void gpud_platform_counters(struct gpud_platform_counters *counters);
  * flags include GPUD_TARGET_KEEP_POWERED when pie-gpud keeps the GPU powered
  * while idle. gpud_platform_gpu_power runs a GPUD_POWER_* operation on that
  * target. It stores an enum gpud_gpu_power_state in *state. It works on the
- * V3D and Mali targets only, and returns -ENODEV for others. ON, OFF, RESET
- * and QUERY work on both. The first ON after pie-gpud starts or the GPU
- * target changes also rereads the target's DMA mask. On V3D, call
+ * V3D, Mali and Adreno targets only, and returns -ENODEV for others. ON, OFF
+ * and QUERY work on all, RESET on V3D and Mali. The first ON after pie-gpud
+ * starts or the GPU target changes also rereads the target's DMA mask. On V3D, call
  * gpud_gpu_mmu(0) before OFF. Otherwise memory held for the MMU cannot
  * retire. HOLD needs the V3D on with its MMU off. It keeps the GPU powered
  * while held memory retires, and RELEASE ends the hold. SUSPEND stops Mali
@@ -202,6 +211,23 @@ int gpud_platform_clock_get(unsigned int clock, unsigned int query, struct gpud_
 int gpud_platform_clock_set_rate(unsigned int clock, unsigned long long rate_hz);
 int gpud_platform_clock_set_state(unsigned int clock, int on, unsigned int *state);
 int gpud_platform_display_handoff(void);
+
+/* Adreno only. Other targets return -ENODEV. gpud_platform_gpu_table_set
+ * gives the kernel the bus address of a top-level table for a
+ * GPUD_GPU_TABLE_* space, or 0 to turn the space off. The table must lie in memory from
+ * gpud_gpu_alloc. gpud_platform_gpu_table_flush drops cached translations.
+ * Both work with and without power. Free memory only after it has left every
+ * table and the flush has succeeded. The kernel can retire it while the GPU
+ * runs. gpud_platform_gpu_firmware has the secure firmware check and start
+ * the zap shader's file. The GPU's cores must have power. It returns 0 if the
+ * shader runs already, and -EPERM after a refusal, which lasts until the
+ * system restarts. gpud_platform_gpu_hardware reads the zap shader's state
+ * and the last fault of the translation unit.
+ */
+int gpud_platform_gpu_table_set(unsigned int space, uint64_t table);
+int gpud_platform_gpu_table_flush(unsigned int space);
+int gpud_platform_gpu_firmware(const void *image, unsigned long size);
+int gpud_platform_gpu_hardware(struct gpud_gpu_hardware *hardware);
 
 /* Display and console. gpud_display_memory reads the display pool figures.
  * gpud_surface_pin pins a client surface by its port. Free it with

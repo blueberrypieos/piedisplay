@@ -68,14 +68,20 @@ void gpud_gpu_reach_map(void *memory,unsigned long long session,int delta)
         else if (i==m->reach_count) m->reach_all=1;
     } else if (m->gpu_maps) {
         m->gpu_maps--;
+        if (!m->gpu_maps && m->info.target==kPIEGfxTargetAdreno && m->deferred && !retirement_error) {
+            memory_held(m,0);
+            m->as_release=1;
+            m->retry_at=0;
+        }
     } else {
         fprintf(stderr,"pie-gpud: GPU unmap handle=%u without a mapping; Mali release names every live address space\n",m->info.handle);
         m->reach_all=1;
     }
     pthread_mutex_unlock(&memory_lock);
 }
-static int mali_named_locked(const struct memory *m)
+static int unmapped_locked(const struct memory *m)
 {
+    if (m->info.target==kPIEGfxTargetAdreno) return !m->gpu_maps && !retirement_error;
     return m->info.target==kPIEGfxTargetMali && !m->gpu_maps && !retirement_error &&
         __atomic_load_n(&mali_spaces,__ATOMIC_ACQUIRE) && __atomic_load_n(&reach_ready,__ATOMIC_ACQUIRE);
 }
@@ -176,7 +182,17 @@ void gpud_memory_budget(struct gpud_memory_budget *budget)
 {
     gpud_gpu_account_budget(&budget->objects,&budget->bytes,&budget->object_limit,&budget->byte_limit);
 }
-static void forget_memory(struct memory *m)
+struct retirement { void (*retired)(void *); void *context; const void *owner; };
+static void retirement_call_locked(const struct retirement *r)
+{
+    if (!r->retired) return;
+    pthread_mutex_unlock(&memory_lock);
+    const void *prior=gpud_thread_owner_set(r->owner);
+    r->retired(r->context);
+    gpud_thread_owner_set(prior);
+    pthread_mutex_lock(&memory_lock);
+}
+static void forget_memory_later(struct memory *m,struct retirement *later)
 {
     if (m->identity && m->mapping_live && surface_unmap(m)) {
         m->info.handle=0;
@@ -189,9 +205,7 @@ static void forget_memory(struct memory *m)
     free(m->segments);
     unsigned int surface=m->identity;
     uint32_t handle=m->info.handle;
-    void (*retired)(void *)=m->retired;
-    void *retired_context=m->retired_context;
-    const void *retired_owner=m->retired_owner;
+    struct retirement retirement={m->retired,m->retired_context,m->retired_owner};
     gpud_gpu_device_uncharge(m->accounted);
     for (struct memory_charge *charge=m->charges,*next;charge;charge=next) {
         next=charge->next;
@@ -200,13 +214,8 @@ static void forget_memory(struct memory *m)
         free(charge);
     }
     free(m);
-    if (retired) {
-        pthread_mutex_unlock(&memory_lock);
-        const void *prior=gpud_thread_owner_set(retired_owner);
-        retired(retired_context);
-        gpud_thread_owner_set(prior);
-        pthread_mutex_lock(&memory_lock);
-    }
+    if (later) *later=retirement;
+    else retirement_call_locked(&retirement);
     if (surface) {
         pthread_mutex_unlock(&memory_lock);
         gpud_phase("memory.surface.drop.begin",handle,0);
@@ -215,6 +224,7 @@ static void forget_memory(struct memory *m)
         pthread_mutex_lock(&memory_lock);
     }
 }
+static void forget_memory(struct memory *m) { forget_memory_later(m,NULL); }
 static int release_memory_ready_locked(struct memory *m,int batch)
 {
     if (!m) return 0;
@@ -235,7 +245,7 @@ static int release_memory_ready_locked(struct memory *m,int batch)
             fprintf(stderr,"pie-gpud: duplicate release handle=%u releasing=%d expected=0\n",m->info.handle,m->releasing);
             gpud_platform_panic("pie-gpud: duplicate memory release");
         }
-        m->as_release=mali_named_locked(m);
+        m->as_release=unmapped_locked(m);
         if (m->as_release) {
             memory_held(m,0);
             if (batch) return 1;
@@ -245,11 +255,12 @@ static int release_memory_ready_locked(struct memory *m,int batch)
         if (m->gpu_maps && m->gpu_exposed && !m->gpu_held)
             fprintf(stderr,"pie-gpud: GPU release handle=%u mappings=%u expected=0; held until the GPU retires\n",m->info.handle,m->gpu_maps);
         int batch_required=gpud_v3d_stay_powered() && !gpu_retire_wait;
-        if (m->gpu_exposed && !m->gpu_proved && ((!gpu_power_off && !gpu_powered_retirement) || !gpu_mmu_disabled || retirement_error || batch_required)) {
+        int mapped=m->info.target==kPIEGfxTargetAdreno && m->gpu_maps;
+        if (mapped || (m->gpu_exposed && !m->gpu_proved && (!gpu_release_window_locked() || batch_required))) {
             if (!m->gpu_held) {
                 release_count_locked(RELEASE_HELD,1);
                 gpud_phase("memory.release.held",m->info.handle,(gpu_power_off<<1)|gpu_mmu_disabled);
-                m->retry_at=0;
+                m->retry_at=mapped?UINT64_MAX:0;
             }
             defer_memory(m); memory_held(m,1);
             return 0;
@@ -290,7 +301,7 @@ static kern_return_t release_one(struct memory *m,unsigned int *cause)
     *cause=results.causes[0];
     return results.results[0];
 }
-static int finish_memory_release_locked(struct memory *m,kern_return_t error,const char *operation,unsigned int cause)
+static int finish_memory_release_locked(struct memory *m,kern_return_t error,const char *operation,unsigned int cause,struct retirement *later)
 {
     int gpu_release=gpu_target(m->info.target);
     m->releasing=0;
@@ -321,7 +332,7 @@ static int finish_memory_release_locked(struct memory *m,kern_return_t error,con
         m->releasing=0;
         return 0;
     }
-    forget_memory(m);
+    forget_memory_later(m,later);
     if (gpu_release) { gpu_release_calls--; pthread_cond_broadcast(&gpu_release_changed); }
     return 0;
 }
@@ -373,10 +384,12 @@ static void release_memory_locked(struct memory *m)
                 (unsigned long long)start, (unsigned long long)elapsed,
                 (unsigned long long)rpc_elapsed, (unsigned long long)(elapsed-rpc_elapsed));
         release_report_locked();
-        if (finish_memory_release_locked(m,error,operation,cause)) {
+        struct retirement later={0};
+        if (finish_memory_release_locked(m,error,operation,cause,&later)) {
             fprintf(stderr, "pie-gpud: %s handle=%llu result=%#x expected=0\n", operation, (unsigned long long)handle, error);
             gpud_platform_panic("pie-gpud: cannot free PIEGfx buffer");
         }
+        retirement_call_locked(&later);
         return;
     }
     if (!m->identity) free(m->va);
@@ -402,14 +415,14 @@ static unsigned int release_memory_batch_locked(struct memory *const *candidates
             break;
         }
         if (request.count && (gpu_target(m->info.target)!=gpu_target(objects[0]->info.target) ||
-            m->as_release!=objects[0]->as_release)) continue;
+            m->as_release!=objects[0]->as_release || (m->as_release && m->info.target!=objects[0]->info.target))) continue;
         objects[request.count]=m;
         request.handles[request.count++]=m->info.handle;
         m->releasing=1;
         if (gpu_target(m->info.target)) gpu_calls++;
     }
     if (!request.count) return 0;
-    int named=objects[0]->as_release;
+    int named=objects[0]->as_release && objects[0]->info.target==kPIEGfxTargetMali;
     PIEGfxReleaseMaliMemoryBatchRequest spaces={.version=kPIEGfxABIVersion,.size=sizeof(spaces),.count=request.count};
     unsigned long long reach[kPIEGfxMaxReleaseMemoryBatch][GPUD_REACH_SESSIONS];
     unsigned int reach_count[kPIEGfxMaxReleaseMemoryBatch];
@@ -500,16 +513,18 @@ static unsigned int release_memory_batch_locked(struct memory *const *candidates
     }
     if (error || !release_reply_valid(&results,size,request.count)) invalid_release_reply(operation,&results,size,request.count);
     int failed=0;
+    struct retirement later[kPIEGfxMaxReleaseMemoryBatch]={0};
     for (unsigned int i=0;i<request.count;i++) {
         struct memory *m=objects[i];
         kern_return_t result=results.results[i];
         if (result) fprintf(stderr,"pie-gpud: %s handle=%u space=%#x result=%#x expected=0\n",operation,m->info.handle,
             named?spaces.addressSpaces[i]:0U,result);
         else release_count_locked(RELEASE_FREED,1);
-        if (finish_memory_release_locked(m,result,operation,results.causes[i])) failed=1;
+        if (finish_memory_release_locked(m,result,operation,results.causes[i],&later[i])) failed=1;
     }
     release_report_locked();
     if (failed) gpud_platform_panic("pie-gpud: batch release refused a non-console object");
+    for (unsigned int i=0;i<request.count;i++) retirement_call_locked(&later[i]);
     memory_release_batches--;
     memory_release_batch_active=0;
     pthread_cond_broadcast(&gpu_release_changed);

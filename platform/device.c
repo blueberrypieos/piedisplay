@@ -38,7 +38,7 @@ static kern_return_t device_result(unsigned int role,uint32_t selector,kern_retu
 static int failed_gpu_call(unsigned int role,uint32_t selector,const uint64_t *input,uint32_t count)
 {
     return role==GPUD_DEVICE_GPU && (selector==kPIEGfxGPUSuspendAck || selector==kPIEGfxDisableInterrupt ||
-        (selector==kPIEGfxGPUPowerState && count==1 && input && input[0]==kPIEGfxTargetMali) ||
+        (selector==kPIEGfxGPUPowerState && count==1 && input && (input[0]==kPIEGfxTargetMali || input[0]==kPIEGfxTargetAdreno)) ||
         (selector==kPIEGfxGPUPower && count==2 && input && input[1]==kPIEGfxPowerOff));
 }
 kern_return_t gpud_device_method(io_connect_t client,uint32_t selector,const uint64_t *input,uint32_t count,

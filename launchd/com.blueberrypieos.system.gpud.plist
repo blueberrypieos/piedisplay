@@ -8,6 +8,8 @@ Copyright (c) 2026 The Blueberry Pie OS Authors -->
 		<key>PATH</key>
 		<string>/usr/sbin:/usr/bin:/sbin:/bin</string>
 	</dict>
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
 	<key>GroupName</key>
 	<string>wheel</string>
 	<key>KeepAlive</key>
